@@ -1,3 +1,4 @@
+import {vaultAPI} from './vault.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -5,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调查与本地快照'};
 const base=fileURLToPath(new URL('../../',import.meta.url));
-const release='0.1.0-alpha.2';
+const release='0.1.0-alpha.3';
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
  try{
@@ -239,10 +240,20 @@ async function history(loc){
  }
  return items.sort((a,b)=>b.at.localeCompare(a.at));
 }
+const cryptoVault=vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName});
 let busy=false;
 const tickets=new Map();
 export async function init(router){
- for(const op of ['scan','bind','scope','fingerprint','snapshot','verify']){
+ router.post('/progress',async(req,res)=>{
+  res.set('Cache-Control','no-store');
+  try{
+   requireThat(req.user?.profile?.admin===true);
+   const root=await fs.realpath(req.user.directories.root);
+   requireThat(req.body?.token&&tickets.get(root)===req.body.token);
+   res.json(cryptoVault.progress(await location(root)));
+  }catch{res.status(403).json({error:'请重新扫描'});}
+ });
+ for(const op of ['vault','scan','bind','scope','fingerprint','snapshot','verify']){
   router.post('/'+op,async(req,res)=>{
    res.set('Cache-Control','no-store');
    if(req.user?.profile?.admin!==true)return res.status(403).json({error:'仅限酒馆管理员使用'});
@@ -262,6 +273,12 @@ export async function init(router){
     if(op==='bind')return res.json(await bind(root,b));
     if(op==='fingerprint')return res.json(await inspect(root,b.keys));
     requireThat(loc.device.state==='bound'&&b.id===loc.device.id,'请重新确认设备身份');
+    if(op==='vault'){
+     requireThat(req.secure||['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress),'请通过本机或 HTTPS 使用加密仓库');
+     const out=await cryptoVault.run(root,loc,b,res);
+     if(out!==null)res.json(out);
+     return;
+    }
     if(op==='scope'){
      requireThat(Array.isArray(b.keys)&&b.keys.length<=64&&b.keys.every(allowed));
      await atomic(loc.local,{id:b.id,name:loc.device.name,keys:b.keys,saved:true});
@@ -270,7 +287,7 @@ export async function init(router){
     if(op==='snapshot')return res.json(await snapshot(root,loc,b));
     requireThat(uuid(b.snapshot));
     return res.json(await verify(await directory(loc.vault,b.snapshot),b.snapshot));
-   }catch(e){res.status(400).json({error:e instanceof Notice?e.message:'操作未完成，请检查文件、权限和可用空间'});}
+   }catch(e){if(res.headersSent)return res.destroy();res.status(400).json({error:e instanceof Notice?e.message:'操作未完成，请检查文件、权限和可用空间'});}
    finally{busy=false;}
   });
  }
