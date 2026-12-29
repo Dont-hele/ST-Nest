@@ -3,9 +3,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-export const info={id:'nest',name:'归巢 · Nest',description:'候鸟本地只读环境调查'};
+export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调查与本地快照'};
 const base=fileURLToPath(new URL('../../',import.meta.url));
-const release='0.1.0-alpha.1';
+const release='0.1.0-alpha.2';
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
  try{
@@ -37,7 +37,10 @@ function category(key){
  if(key.startsWith('.st-bainiaodata/'))return '构画待核';
  return mainDirs.has(key)?'常规数据':'待识别';
 }
-async function scan(root){
+function blockedFile(name){
+ return /^(?:secrets\.json|\.env(?:\..*)?|credentials\.json)$|\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$|\.(?:pem|p12|key)$/i.test(name);
+}
+async function scan(root, collect){
  const counts=new Map(),issues={links:0,unreadable:0,special:0},addons=[];
  let seen=0;
  async function walk(dir,parts){
@@ -46,6 +49,7 @@ async function scan(root){
   for(const entry of list){
    if(++seen>500000||parts.length>100)throw Error('limit');
    const p=path.join(dir,entry.name);
+   if(!parts.length&&entry.name===marker)continue;
    if(entry.isSymbolicLink()){issues.links++;continue;}
    if(entry.isDirectory()){await walk(p,[...parts,entry.name]);continue;}
    if(!entry.isFile()){issues.special++;continue;}
@@ -55,7 +59,9 @@ async function scan(root){
    let key=parts[0]||'根目录文件';
    if(key==='baibaoku')key+='/'+(parts[1]||'根目录文件');
    if(key==='.st-bainiaodata')key+='/'+(parts.slice(1,3).join('/')||'根目录文件');
+   if(collect)collect({key,rel:[...parts,entry.name].join("/"),size:st.size,mtime:st.mtimeMs});
    const item=counts.get(key)||{key,category:category(key),files:0,bytes:0};
+   if(blockedFile(entry.name))item.blocked=true;
    item.files++;item.bytes+=st.size;counts.set(key,item);
   }
  }
@@ -84,20 +90,188 @@ async function scan(root){
  const host={platform:process.platform,node:process.version,version:clean((await metadata(base,'package.json'))?.version)||'未知',git:await git};
  return {format:1,nest:release,at:new Date().toISOString(),host,folders,addons,issues};
 }
+import os from 'node:os';
+import {createHash,randomUUID} from 'node:crypto';
+import {createReadStream,createWriteStream} from 'node:fs';
+import {pipeline} from 'node:stream/promises';
+
+const marker='.migratory-instance.json';
+const hash=x=>createHash('sha256').update(x).digest('hex');
+const uuid=x=>typeof x==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x);
+const allowed=k=>mainDirs.has(k)||k==='.st-bainiaodata/storage-v1/records';
+const safeName=s=>typeof s==='string'&&s.trim().length>0&&s.length<=48&&!/[\x00-\x1f]/.test(s);
+class Notice extends Error{}
+function requireThat(ok,msg='无效请求'){if(!ok)throw new Notice(msg);}
+async function stat(p){
+ try{return await fs.lstat(p);}catch(e){if(e.code==='ENOENT')return null;throw e;}
+}
+async function directory(parent,name,create=false){
+ const dir=path.join(parent,name);
+ if(create&&!(await stat(dir)))await fs.mkdir(dir,{mode:0o700});
+ const st=await stat(dir);
+ requireThat(!st||st.isDirectory(),'目录存在链接或同名文件，已停止');
+ return dir;
+}
+async function readJson(p,max=65536){
+ const st=await stat(p);
+ if(!st)return null;
+ requireThat(st.isFile()&&st.size<=max,'记录损坏或为链接');
+ const v=JSON.parse(await fs.readFile(p,'utf8'));
+ requireThat(v&&typeof v==='object','记录格式异常');
+ return v;
+}
+async function atomic(p,obj){
+ const tmp=p+'.'+randomUUID()+'.tmp';
+ await fs.writeFile(tmp,JSON.stringify(obj),{flag:'wx',mode:0o600});
+ await fs.rename(tmp,p);
+}
+async function location(root,create=false){
+ const home=await fs.realpath(os.homedir());
+ const store=await directory(home,'.migratory-nest',create);
+ requireThat(!store.startsWith(root+path.sep)&&root!==store&&!root.startsWith(store+path.sep),'快照目录与数据目录重叠');
+ // Both the installation path and the authenticated user directory define the binding.
+ const scope=hash(JSON.stringify([base,root])).slice(0,24);
+ const vault=await directory(store,scope,create);
+ const pin=path.join(root,marker),local=path.join(vault,'device.json');
+ const tag=await readJson(pin),saved=await readJson(local);
+ const bound=tag&&uuid(tag.id)&&saved?.id===tag.id&&safeName(saved?.name);
+ const device=bound?{state:'bound',name:saved.name,id:saved.id,keys:Array.isArray(saved.keys)?saved.keys.filter(allowed):[],saved:saved.saved===true}:
+  {state:tag||saved?'changed':'new'};
+ return {vault,pin,local,device,scope};
+}
+async function bind(root,b){
+ const {pin,local,device}=await location(root,true);
+ requireThat(safeName(b.name),'请输入 1 至 48 个字符的设备名称');
+ requireThat(device.state===b.state&&device.id===b.id,'身份已变更，请重新扫描');
+ requireThat(device.state!=='changed'||b.replace===true,'疑似复制或移动，需确认新身份');
+ const id=device.id||randomUUID();
+ if(!device.id)await atomic(pin,{id});
+ await atomic(local,{id,name:b.name.trim(),keys:device.keys||[],saved:device.saved===true});
+ return (await location(root)).device;
+}
+async function list(root,keys){
+ requireThat(Array.isArray(keys)&&keys.length&&keys.length<=64&&keys.every(allowed),'请选择开放的目录');
+ const files=[];
+ const r=await scan(root,f=>{if(keys.includes(f.key))files.push(f);});
+ requireThat(!r.folders.some(f=>keys.includes(f.key)&&f.blocked),'检测到敏感文件或数据库，请重新扫描并排除此目录');
+ requireThat(!r.issues.unreadable,'存在无法读取的项目，已暂停快照');
+ requireThat(files.length&&keys.every(k=>files.some(f=>f.key===k)),'所选目录为空或已变化，请重新扫描');
+ files.sort((a,b)=>a.rel<b.rel?-1:a.rel>b.rel?1:0);
+ return files;
+}
+async function checked(root,rel){
+ requireThat(typeof rel==='string'&&!rel.includes('\\')&&!rel.includes(':'));
+ const parts=rel.split('/');
+ let target=root;
+ for(const [i,part] of parts.entries()){
+  requireThat(part&&part!=='.'&&part!=='..');
+  target=path.join(target,part);
+  const st=await fs.lstat(target);
+  requireThat(i===parts.length-1?st.isFile()&&st.nlink===1:st.isDirectory(),'发现链接或文件类型变化，已中止');
+ }
+ return target;
+}
+async function digest(file){
+ const h=createHash('sha256');
+ for await(const chunk of createReadStream(file))h.update(chunk);
+ return h.digest('hex');
+}
+async function inspect(root,keys){
+ const files=await list(root,keys);
+ const seen=new Set();let bytes=0,repeated=0,extra=0;
+ for(const f of files){
+  const p=await checked(root,f.rel);
+  const sha=await digest(p);
+  if(seen.has(sha)){repeated++;extra+=f.size;}
+  seen.add(sha);bytes+=f.size;
+  f.sha=sha;
+ }
+ return {files:files.length,bytes,repeated,extra,fingerprint:hash(JSON.stringify(files.map(f=>[f.rel,f.sha])))};
+}
+async function verify(dir,expected){
+ const raw=await readJson(path.join(dir,'manifest.json'),128*1024*1024);
+ requireThat(raw&&raw.id===expected&&Array.isArray(raw.files)&&raw.files.length>0&&raw.files.length<=500000,'快照清单不完整');
+ const {checksum,...body}=raw;
+ requireThat(hash(JSON.stringify(body))===checksum,'快照清单校验失败');
+ for(const f of raw.files){
+  const p=await checked(dir,'data/'+f.rel);
+  requireThat((await fs.stat(p)).size===f.size&&await digest(p)===f.sha,'校验失败，快照内容已改变');
+ }
+ return {id:expected,at:raw.at,count:raw.files.length,bytes:raw.bytes};
+}
+async function snapshot(root,loc,b){
+ const {vault,device}=loc;
+ requireThat(device.state==='bound'&&b.id===device.id,'请先登记本机');
+ const files=await list(root,b.keys);
+ const bytes=files.reduce((n,f)=>n+f.size,0);
+ requireThat(bytes===b.bytes&&files.length===b.count,'数量或大小已变，请重新扫描');
+ const space=await fs.statfs(vault);
+ requireThat(space.bavail*space.bsize>bytes+files.length*8192+64*1024*1024,'可用空间不足，需额外保留 64 MiB');
+ const id=randomUUID(),temp=path.join(vault,'.partial-'+id),out=path.join(vault,id);
+ await fs.mkdir(temp,{mode:0o700});
+ try{
+  const records=[];
+  for(const f of files){
+   const src=await checked(root,f.rel),dest=path.join(temp,'data',f.rel);
+   await fs.mkdir(path.dirname(dest),{recursive:true,mode:0o700});
+   const sha=createHash('sha256'),stream=createReadStream(src);
+   stream.on('data',chunk=>sha.update(chunk));
+   await pipeline(stream,createWriteStream(dest,{flags:'wx',mode:0o600}));
+   records.push({...f,sha:sha.digest('hex')});
+  }
+  const manifest={id,at:new Date().toISOString(),bytes,files:records};
+  await atomic(path.join(temp,'manifest.json'),{...manifest,checksum:hash(JSON.stringify(manifest))});
+  const summary=await verify(temp,id);
+  requireThat(JSON.stringify(files)===JSON.stringify(await list(root,b.keys)),'源数据发生变化，请空闲时重试');
+  requireThat(!(await stat(out)),'目标快照已存在');
+  await fs.rename(temp,out);
+  return summary;
+ }catch(e){await fs.rm(temp,{recursive:true,force:true});throw e;}
+}
+async function history(loc){
+ const items=[];
+ if(loc.device.state==='bound'){
+  for(const id of await fs.readdir(loc.vault)){
+   if(!uuid(id))continue;
+   const st=await stat(path.join(loc.vault,id));
+   if(st?.isDirectory())items.push({id,at:new Date(st.mtimeMs).toISOString()});
+  }
+ }
+ return items.sort((a,b)=>b.at.localeCompare(a.at));
+}
 let busy=false;
+const tickets=new Map();
 export async function init(router){
- router.post('/scan',async(req,res)=>{
-  res.set('Cache-Control','no-store');
-  if(req.user?.profile?.admin!==true)return res.status(403).json({error:'仅限酒馆管理员使用'});
-  const root=req.user?.directories?.root;
-  if(!root||typeof root!=='string')return res.status(422).json({error:'无法识别当前用户数据目录'});
-  if(busy)return res.status(409).json({error:'已有扫描进行中，请稍后再试'});
-  busy=true;
-  try{
-   const dir=await fs.realpath(root);
-   if(dir===path.parse(dir).root||dir===path.resolve(base))throw Error('root');
-   res.json(await scan(dir));
-  }catch(e){res.status(500).json({error:e.message==='limit'?'目录层数或条目数超出限制':'扫描未完成，请检查目录和读取权限'});}
-  finally{busy=false;}
- });
+ for(const op of ['scan','bind','scope','fingerprint','snapshot','verify']){
+  router.post('/'+op,async(req,res)=>{
+   res.set('Cache-Control','no-store');
+   if(req.user?.profile?.admin!==true)return res.status(403).json({error:'仅限酒馆管理员使用'});
+   if(busy)return res.status(409).json({error:'已有任务进行中，请稍后再试'});
+   busy=true;
+   try{
+    const b=req.body||{},root=await fs.realpath(req.user.directories.root);
+    requireThat(root!==path.parse(root).root&&root!==path.resolve(base));
+    const loc=await location(root);
+    if(op==='scan'){
+     const data=await scan(root);
+     for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
+     const token=randomUUID();tickets.set(root,token);
+     return res.json({...data,device:loc.device,history:await history(loc),scope:loc.scope,token});
+    }
+    requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
+    if(op==='bind')return res.json(await bind(root,b));
+    if(op==='fingerprint')return res.json(await inspect(root,b.keys));
+    requireThat(loc.device.state==='bound'&&b.id===loc.device.id,'请重新确认设备身份');
+    if(op==='scope'){
+     requireThat(Array.isArray(b.keys)&&b.keys.length<=64&&b.keys.every(allowed));
+     await atomic(loc.local,{id:b.id,name:loc.device.name,keys:b.keys,saved:true});
+     return res.json({ok:true});
+    }
+    if(op==='snapshot')return res.json(await snapshot(root,loc,b));
+    requireThat(uuid(b.snapshot));
+    return res.json(await verify(await directory(loc.vault,b.snapshot),b.snapshot));
+   }catch(e){res.status(400).json({error:e instanceof Notice?e.message:'操作未完成，请检查文件、权限和可用空间'});}
+   finally{busy=false;}
+  });
+ }
 }
