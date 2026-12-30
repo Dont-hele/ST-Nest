@@ -8,7 +8,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.4';
+const version='0.1.0-alpha.4.1';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){

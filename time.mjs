@@ -305,7 +305,23 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
      const st=sync.lstatSync(dest);
      ok(st.isFile()&&st.nlink===1&&st.size===now.length&&sha(sync.readFileSync(dest))===b.expected,'目标已变化，取消恢复');
      sync.renameSync(tmp,dest);
-    }else sync.linkSync(tmp,dest);
+    }else{
+     // Keep atomic no-clobber creation where available. On filesystems that
+     // prohibit links, create a separate exclusive copy of the verified file.
+     try{
+      try{sync.linkSync(tmp,dest);}
+      catch(err){
+       if(!['EPERM','EACCES','ENOTSUP','EOPNOTSUPP','ENOSYS','EXDEV','EMLINK','EINVAL'].includes(err.code))throw err;
+       sync.copyFileSync(tmp,dest,sync.constants.COPYFILE_EXCL);
+       const st=sync.lstatSync(dest);
+       ok(st.isFile()&&st.nlink===1&&st.size===data.length&&sha(sync.readFileSync(dest))===sha(data),'新文件校验失败，请检查聊天列表，保留历史记录');
+      }
+     }catch(err){
+      if(err instanceof Error && !err.code)throw err;
+      const hint={EEXIST:'目标已存在，未覆盖。请刷新后重新比较',ENOSPC:'存储空间不足',EDQUOT:'存储配额不足',EACCES:'系统拒绝写入聊天目录',EROFS:'聊天目录只读',EPERM:'系统不允许创建新文件'};
+      ok(false,hint[err.code]||'创建新聊天文件失败 · '+String(err.code||'未知错误').slice(0,24));
+     }
+    }
    }finally{await fs.rm(tmp,{force:true});}
    return {ok:true,file:path.basename(dest)};
   }
