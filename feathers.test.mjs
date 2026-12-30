@@ -39,6 +39,9 @@ try{
  const remote={...local,source:'github.com/another/JS-Slash-Runner',revision:'b'.repeat(40)};
  const env=a=>({addons:[a],host:{version:'1.2.3'}});
  const check=(policy,choice,b=remote)=>compare(env(local),env(b),[],policy,{'global/test':choice});
+ assert.equal(local.branch,git(dir,'branch','--show-current').trim());
+ assert.equal(check('keep',null,{...local,branch:'different'}).blocked,true);
+ assert.equal(compare({...env(local),host:{version:'1',git:{branch:'release'}}},{...env(local),host:{version:'1',git:{branch:'staging'}}},[]).blocked,true);
  assert.equal(check().blocked,false);
  assert.equal(check().sources.length,1);
  assert.equal(check('ask').blocked,true);

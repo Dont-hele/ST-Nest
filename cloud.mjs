@@ -1,3 +1,4 @@
+import {relay} from './relay.mjs';
 import {driveAPI,validId,digest,shutdown} from './drive.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -254,8 +255,60 @@ export function cloudAPI(deps){
   }catch(e){if(e.message==='paused'||j.closed)return;j.error=err(e);j.first||=now();j.retry=now()+Math.min(600000,15000*2**Math.min(j.attempts++,6));}
   finally{j.active=false;j.phase='idle';}
  }
- async function action(loc,folder,s,ctx,b,env){
+ async function action(loc,folder,s,ctx,b,env,gate){
   const scope=loc.scope,j=jobs.get(scope);
+  if(b.op==='cloudRelay'){
+   const db=ctx.db,me=loc.device.id;
+   ok(j&&j.id===s.id&&db.cloud,'请先启用本仓库云备份');
+   const d=await drive.connect(loc,db.cloud.account);
+   const commit=ctx.commit;
+   const transfer=async(row,cmd,fence)=>{
+    const cfg=row.settings,local=db.relay7;
+    const keys=[...new Set([...cfg.preset.keys,...cfg.scripts.map(id=>'@script:'+id),
+     ...cfg.addons.filter(id=>/^(用户|全局)\//.test(id)).map(id=>'@enabled:'+id.split('/')[1])])].sort();
+    ok(keys.every(ctx.valid),'扩展名不受支持，请检查齐羽');
+    const basis=digest(json(['relay7',local.folder,keys]));
+    const proof=row.ref?.point;
+    ok(!db.undo?.pending,'请先回退未完成任务');
+    if(cmd==='release'||cmd==='publish'){
+     ok(!j.active&&!j.cfg.hold,'请等待上传结束或恢复上传');
+     ok(!proof||local.applied===proof,'请先接收并核对上次交接');
+     ok(!row.review||b.confirm===true,'人工接管后需要确认方可发布');
+     const p=await ctx.travel.record('接力 · '+cfg.preset.name,'relay',keys);
+     const current=db.beacons.find(x=>x.id===p.id);
+     ok(current.files.length,'范围为空，已暂停');
+     for(const id of cfg.addons)ok(current.env.addons.some(x=>x.scope+'/'+x.id===id),'请先安装并检查 '+id);
+     const before=db.bases?.[basis]||{};
+     if(cmd==='publish'&&proof&&current.signature===row.ref.signature&&!row.review)return {unchanged:true};
+     const present=Object.fromEntries(current.files.map(x=>[x.rel,x.hash]));
+     const deleted=Object.keys(before).filter(r=>!present[r]);
+     if(deleted.length&&b.confirmDelete!==p.signature)return {blocked:true,deleted,signature:p.signature};
+     await fence();await run(j);
+     ok(!j.error&&j.remote&&j.acks.has('point:'+p.id),'接力快照尚未校验，请稍后重试');
+     await fence();await ctx.travel.verify(current);
+     return {device:me,remote:j.remote,point:p.id,revision:row.revision,signature:p.signature,basisId:basis,basis,present};
+    }
+    const ref=row.ref;
+    ok(ref.basisId===basis,'同步范围已变化，请先由上次来源设备重新发布');
+    ok(ref.revision===row.revision,'预设已修改，请由来源设备重新发布');
+    const options={remote:ref.remote,point:proof,keys,mode:'increment',policy:'ask'};
+    const gate={basis,cfg,fence,signature:ref.signature,head:row.id};
+    const plan=await action(loc,folder,s,ctx,{...options,op:'cloudPlan'},env,gate);
+    if(cmd==='preview'||plan.alignment.blocked||cmd==='pull'&&(plan.manualOnly||!plan.baseline||row.review||cfg.scripts.length&&plan.changes.some(c=>c.rel.startsWith('@script:'))))return {plan};
+    if(cmd==='resolve')ok(b.planToken===plan.token&&b.confirm===true,'预览已变，请重新核对');
+    const out=await action(loc,folder,s,ctx,{...options,op:'cloudApply',token6:plan.token,resolve:b.resolve,automatic:cmd==='pull'},env,gate);
+    await fence();local.applied=proof;await commit();return {received:proof,changed:out.changed};
+   };
+   try{
+    const result=await relay({d,me,db,commit,vault:s.id,valid:ctx.valid,request:b,transfer,
+     seal:(obj,id)=>encode(j.key,json(obj),'relay7/'+id),
+     open:(buf,id)=>JSON.parse(decode(j.key,buf,'relay7/'+id))});
+    return {...result,applied:db.relay7?.applied,background:db.opts.background};
+   }catch(e){
+    if(/^[\u4e00-\u9fff]/.test(e.message))ok(false,e.message.slice(0,160));
+    throw e;
+   }
+  }
   if(b.op==='cloudControl'){
    ok(j&&j.id===s.id&&ctx.db.cloud,'请先启用本仓库云备份');
    ok(['pause','resume','speed'].includes(b.command));
@@ -330,8 +383,8 @@ export function cloudAPI(deps){
   ok(received===item.size);
   }
   if(['cloudBeacons','cloudPlan','cloudApply'].includes(b.op)){
-   ok(loc.device.id!==m.device.id,'请选择另一台设备的航标');
-   return ctx.travel.remote(b,m,download);
+   ok(gate||loc.device.id!==m.device.id,'请选择另一台设备的航标');
+   return ctx.travel.remote(b,m,download,gate);
   }
   ok(b.op==='cloudRecover');
   const item=m.items.find(i=>i.id===b.entry);

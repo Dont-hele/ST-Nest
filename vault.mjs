@@ -1,3 +1,4 @@
+import {guard,cancelGuard} from './guardian.mjs';
 import {cloudAPI} from './cloud.mjs';
 import {timeAPI} from './time.mjs';
 import {pipeline} from 'node:stream/promises';
@@ -146,11 +147,12 @@ async function parsePayload(fd,key,id,out,permit,progress,select){
 export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base,env}){
  const cloud=cloudAPI({readJson,atomic,requireThat,encode,decode,header,open,idOK,stat});
  const time=timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat,space,exclusive,base});
- const sessions=new Map(),uploads=new Map(),progresses=new Map();
+ const exits=new Map(),sessions=new Map(),uploads=new Map(),progresses=new Map();
  const fail='无法解锁或校验。请检查密码、恢复码和文件完整性';
  const permit=rel=>{const parts=rel.split('/');return allowed(parts[0]==='.st-bainiaodata'?parts.slice(0,3).join('/'):parts[0])&&!blockedFile(parts.at(-1));};
  const timeout=ms=>Math.min(60,Math.max(1,Number(ms)||15))*60000;
  function drop(scope,idle=false){
+  cancelGuard(scope);clearTimeout(exits.get(scope));exits.delete(scope);
   time.drop(scope,idle);
   const old=sessions.get(scope);
   if(old){clearTimeout(old.timer);old.key.fill(0);sessions.delete(scope);}
@@ -268,7 +270,7 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   }
   const s=sessions.get(scope);
   requireThat(s&&s.id===b.box&&s.handle===b.handle,'仓库已锁定，请重新解锁');
-  touch(scope,s);
+  if(op!=='cloudRelay'||b.cmd!=='status')touch(scope,s);
   const folder=await directory(top,s.id),config=path.join(folder,'key.json'),conf=await readJson(config);
   check(conf?.id===s.id);
   if(op==='preferences5'){
@@ -279,6 +281,27 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
     conf.device=wrap(Buffer.from(ticket,'base64url'),s.key,magic+s.id+'device');
    }else delete conf.device;
    await atomic(config,conf);s.ttl=ttl;return {ticket,minutes:ttl/60000};
+  }
+  if(op==='cloudRelay'){
+   if(b.cmd==='leaving'){
+    clearTimeout(exits.get(scope));
+    const timer=setTimeout(async()=>{
+     if(exits.get(scope)!==timer||sessions.get(scope)!==s)return;
+     try{await exclusive(async()=>{
+      const result=await time.invoke(root,loc,folder,s,{op:'cloudRelay',cmd:'release',head:b.head});
+      if(!result.owner)cancelGuard(scope);
+     });}catch{}finally{if(exits.get(scope)===timer)exits.delete(scope);}
+    },12000);timer.unref();exits.set(scope,timer);return {queued:true};
+   }
+   clearTimeout(exits.get(scope));exits.delete(scope);
+   const state=await time.invoke(root,loc,folder,s,b);
+   if(state.ready&&state.background&&!state.review&&(!state.ref||state.applied===state.ref.point)){
+    guard(scope,{root,scope,id:s.id,device:loc.device.id,key:s.key,head:state.head,generation:loc.generation});
+   }else cancelGuard(scope);
+   return state;
+  }
+  if(op==='cloudPause'||op==='cloudSettings'&&!b.enabled||op==='timeSettings'&&!b.opts?.background){
+   cancelGuard(scope);clearTimeout(exits.get(scope));exits.delete(scope);
   }
   if(typeof op==='string'&&op.startsWith('cloud'))return time.invoke(root,loc,folder,s,b);
   if(typeof op==='string'&&op.startsWith('time')&&op!=='timeArm'){
@@ -374,9 +397,14 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   }
   throw new Notice('未知仓库操作');
  }
- return {valid:(scope,b)=>!!sessions.get(scope)&&sessions.get(scope).handle===b.handle&&sessions.get(scope).id===b.box,uploading:scope=>uploads.has(scope),stop:scope=>drop(scope),progress:loc=>progresses.get(loc.scope)||{},async run(root,loc,b,res){
+ return {async finish(root,loc,s,head){
+  const folder=await directory(await directory(loc.vault,'encrypted'),s.id);
+  await time.invoke(root,loc,folder,s,{op:'timeArm'});
+  try{await time.invoke(root,loc,folder,s,{op:'cloudRelay',cmd:'release',head});}
+  finally{time.drop(loc.scope,false);}
+ },valid:(scope,b)=>!!sessions.get(scope)&&sessions.get(scope).handle===b.handle&&sessions.get(scope).id===b.box,uploading:scope=>uploads.has(scope),stop:scope=>drop(scope),progress:loc=>progresses.get(loc.scope)||{},async run(root,loc,b,res){
   const current=sessions.get(loc.scope);
-  const active=current&&b.handle===current.handle?current:null;
+  const active=current&&b.handle===current.handle&&!(b.op==='cloudRelay'&&b.cmd==='status')?current:null;
   if(active)clearTimeout(active.timer);
   try{return await route(root,loc,b,res);}
   catch(e){if(e instanceof Notice)throw e;if(/^cloud|^drive/.test(b.op)&&b.op!=='driveJoin')throw new Notice(e.message==='auth'?'请先连接 Google Drive 或重新授权':'云端请求失败，请检查授权、网络和数据完整性');throw new Notice(['driveJoin','import','unlock','password','decrypt','check'].includes(b.op)?fail:'操作失败，请检查文件和磁盘空间');}

@@ -1,3 +1,4 @@
+import {putScript,scriptRows} from './relay.mjs';
 import {details} from './fingerprint.mjs';
 import {canonical} from './feathers.mjs';
 // A beacon is an authenticated live inventory, independent of history retention.
@@ -31,7 +32,8 @@ export function compare(local,remote,ignore,policy='keep',choices={}){
   if(different)sources.push({id,left,right,action});
   const info=legacy?null:details(a,b);
   if(info&&(info.partial||info.files.length))diagnostics.push({id,...info});
-  const same=a&&b&&a.version===b.version&&a.code&&a.code===b.code;
+  const sameBranch=!a||!b||a.branch===undefined||b.branch===undefined||a.branch===b.branch;
+  const same=sameBranch&&a&&b&&a.version===b.version&&a.code&&a.code===b.code;
   if(!same||action!=='keep'){
    const direct=!!b&&(!right||!b.revision||b.state!=='clean'||!!a&&(a.state!=='clean'||!left));
    diff.push({id,local:briefAddon(a),remote:briefAddon(b),action,direct});
@@ -39,15 +41,17 @@ export function compare(local,remote,ignore,policy='keep',choices={}){
  }
  const a=local.host.version,b=remote.host.version;
  const order=a.localeCompare(b,'en',{numeric:true});
- return {policy,sources,legacy,diagnostics,local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:legacy||a!==b||a==='未知'||!!diff.length};
+ const hostBranches=[local.host.git?.branch,remote.host.git?.branch];
+ const branchConflict=hostBranches.every(Boolean)&&hostBranches[0]!==hostBranches[1];
+ return {hostBranches,branchConflict,policy,sources,legacy,diagnostics,local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:branchConflict||legacy||a!==b||a==='未知'||!!diff.length};
 }
 export function migration({root,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env,task,space}){
  const opts=db.beaconOpts||{auto:true,exit:true,follow:true,keys:[],presets:[]};
  const keysOf=keys=>{
-  ok(Array.isArray(keys)&&keys.length&&keys.length<=48&&keys.every(valid),'请选择有效范围');
+  ok(Array.isArray(keys)&&keys.length&&keys.length<=2048&&keys.every(valid),'请选择有效范围');
   return [...new Set(keys)].sort();
  };
- const virtual=r=>Object.hasOwn(fields,r);
+ const virtual=r=>r.startsWith('@enabled:')||r.startsWith('@script:')||Object.hasOwn(fields,r);
  function validate(rel,data){
   ok(permit(rel));
   if(['chats','group chats'].includes(kind(rel)))parseChat(data);
@@ -89,9 +93,9 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   return files;
  }
  const fingerprint=files=>digest(files.map(i=>[i.rel,i.hash]));
- async function record(name='',trigger='manual'){
-  if(trigger!=='manual'&&!opts[trigger])return;
-  const keys=keysOf(opts.follow?(db.opts.auto?db.opts.backup:db.opts.keys):opts.keys);
+ async function record(name='',trigger='manual',override){
+  if(!override&&trigger!=='manual'&&!opts[trigger])return;
+  const keys=keysOf(override||(opts.follow?(db.opts.auto?db.opts.backup:db.opts.keys):opts.keys));
   await prepare();
   const files=await inventory(keys,true);
   ok(files.length||db.beacons?.length,'未找到可迁徙文件，请先核对所选范围');
@@ -99,9 +103,11 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   ok(stamp===fingerprint(await inventory(keys)),'记录期间内容发生变化，请重试');
   const environment=env(),signature=digest([keys,stamp,environment]);
   const list=db.beacons||[];
+  if(override&&list[0]?.relay&&list[0]?.signature===signature)return brief(list[0]);
   if(!name&&list[0]?.signature===signature)return brief(list[0]);
-  const point={id:randomUUID(),at:Date.now(),name,keys,files,signature,env:environment};
-  db.beacons=[point,...list.filter((p,i)=>p.name||i<9)];
+  const point={...(override?{relay:true}:{}),id:randomUUID(),at:Date.now(),name,keys,files,signature,env:environment};
+  const protectedIds=new Set([db.relay7?.applied,db.relay7?.pending?.point]);
+  db.beacons=[point,...list.filter((p,i)=>p.relay?(!override||protectedIds.has(p.id)):p.name||i<9)];
   await save();return brief(point);
  }
  // Recheck each destination synchronously immediately before replacing it.
@@ -116,10 +122,22 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   ok(permit(rel));
   let file=root,source;
   if(virtual(rel)){
+   ok(item,'虚拟设置不能直接删除');
    file=path.join(root,'settings.json');
    const st=fs.lstatSync(file);ok(st.isFile()&&st.nlink===1);
    source=JSON.parse(fs.readFileSync(file));
    const prev={},next=JSON.parse(data);
+   if(rel.startsWith('@enabled:')){
+    const id='third-party/'+rel.slice(9),cfg=source.extension_settings??={};
+    const list=cfg.disabledExtensions??[];
+    ok(Array.isArray(list)&&typeof next==='boolean'&&hash(JSON.stringify(!list.includes(id)))===expected,'扩展开关已变化');
+    cfg.disabledExtensions=next?list.filter(x=>x!==id):[...new Set([...list,id])];
+   }else if(rel.startsWith('@script:')){
+    const id=rel.slice(8);
+    ok(hash(JSON.stringify(scriptRows(source).get(id)||null))===expected,'脚本已变化');
+    putScript(source,id,next);
+    ok(hash(JSON.stringify(scriptRows(source).get(id)||null))===item.hash,'脚本文件夹冲突，请先手动核对');
+   }else{
    for(const field of fields[rel]){
     let obj=source;const parts=field.split('.'),key=parts.pop();
     for(const part of parts)obj=obj[part]??={};
@@ -131,7 +149,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
      else obj[key]={...next[field],regex:old?.regex,regex_presets:old?.regex_presets};
     }else if(Object.hasOwn(next,field))obj[key]=next[field];else delete obj[key];
    }
-   ok(hash(JSON.stringify(prev))===expected,'设置已变化');
+   ok(hash(JSON.stringify(prev))===expected,'设置已变化');}
    data=Buffer.from(JSON.stringify(source,null,4));
   }else{
    const parts=rel.split('/'),leaf=parts.pop();
@@ -182,20 +200,32 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   if(b.op==='timeRollback')return undo();
   if(b.op==='timeBeaconSave'){
    const o=b.options;ok(Array.isArray(o.presets)&&o.presets.length<=30);
+   ok(o.presets.every(p=>typeof p.name==='string'&&p.name.trim()&&p.name.length<=48)&&new Set(o.presets.map(p=>p.name.trim())).size===o.presets.length,'预设名称为空或重复');
+   const locked=db.relay7?.preset;
+   if(locked&&opts.presets.some(p=>p.name===locked.name&&JSON.stringify(p.keys)===JSON.stringify(locked.keys)))
+    ok(o.presets.some(p=>p.name===locked.name&&JSON.stringify(p.keys)===JSON.stringify(locked.keys)),'请先更换接力预设');
    db.beaconOpts={auto:!!o.auto,exit:!!o.exit,follow:!!o.follow,keys:o.follow?[]:keysOf(o.keys),
     presets:o.presets.map(p=>({name:String(p.name).slice(0,48),keys:keysOf(p.keys)}))};
    await prepare();await save();return {ok:true};
   }
   if(b.op==='timeBeaconCreate')return record(String(b.name||'').trim().slice(0,48));
-  return {opts,keys:db.opts.auto?db.opts.backup:db.opts.keys,points:(db.beacons||[]).map(brief),undo:db.undo&&{at:db.undo.at,count:db.undo.rows.length,pending:db.undo.pending}};
+  return {opts,keys:db.opts.auto?db.opts.backup:db.opts.keys,points:(db.beacons||[]).filter(p=>!p.relay).map(brief),undo:db.undo&&{at:db.undo.at,count:db.undo.rows.length,pending:db.undo.pending}};
  }
- async function remote(b,m,download){
-  const points=m.beacons||[];
+ async function remote(b,m,download,gate){
+  const points=(m.beacons||[]).filter(p=>gate?!!p.relay:!p.relay);
   if(b.op==='cloudBeacons')return {device:m.device,points:points.map(brief)};
   const p=points.find(x=>x.id===b.point);ok(p,'航标已更新，请重新选择');
   const keys=keysOf(b.keys);ok(keys.every(k=>p.keys.includes(k)));
   ok(Array.isArray(b.ignore||[])&&(b.ignore||[]).every(i=>typeof i==='string'));
-  const alignment=compare(env(),p.env,b.ignore||[],b.policy,b.automatic?{}:b.choices);
+  const here=env();
+  let excluded=b.ignore||[];
+  if(gate){
+   ok(p.signature===gate.signature&&p.relay,'接力快照校验失败');
+   const ids=gate.cfg.addons,all=[...here.addons,...p.env.addons].map(a=>a.scope+'/'+a.id);
+   excluded=all.filter(id=>!ids.includes(id));
+   ok(ids.every(id=>all.includes(id)),'选中的扩展已缺失');
+  }
+  const alignment=compare(here,p.env,excluded,b.policy,b.automatic?{}:b.choices);
   const src=new Map(),names=new Map();
   ok(digest([p.keys,fingerprint(p.files),p.env])===p.signature,'航标清单不完整');
   for(const f of p.files){
@@ -205,7 +235,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   }
   const live=await inventory(keys),dst=new Map(live.map(i=>[i.rel,i]));
   for(const i of live)ok(!names.has(fold(i.rel))||names.get(fold(i.rel))===i.rel,'跨平台文件名冲突');
-  const baseId=digest([m.device.id,keys]),base=db.bases?.[baseId],changes=[];
+  const baseId=gate?.basis||digest([m.device.id,keys]),base=db.bases?.[baseId],changes=[];
   ok(['keep','mirror','increment'].includes(b.mode));
   for(const rel of new Set([...src.keys(),...dst.keys()])){
    const a=dst.get(rel)?.hash,c=src.get(rel)?.hash,prior=base?.[rel];
@@ -218,12 +248,15 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    }
    changes.push({rel,type});
   }
-  const token=digest([p.signature,baseId,b.mode,alignment,fingerprint(live),changes,db.undo?.at]);
-  if(b.op==='cloudPlan')return {token,alignment,changes,baseline:!!base};
+  const token=digest([gate?.head,p.signature,baseId,b.mode,alignment,fingerprint(live),changes,db.undo?.at]);
+  const deletion=changes.some(c=>c.type==='移入回退点');
+  const settings=changes.some(c=>virtual(c.rel));
+  const manualOnly=deletion||settings||!!gate&&changes.some(c=>['characters','OpenAI Settings','worlds','QuickReplies'].includes(kind(c.rel)))||changes.some(c=>c.type==='冲突');
+  if(b.op==='cloudPlan')return {token,alignment,changes,baseline:!!base,manualOnly};
   ok(b.op==='cloudApply'&&token===b.token6,'预览已过期，请重新比较');
   ok(!alignment.blocked,'请先完成齐羽并重新扫描');
   ok(!db.undo?.pending,'请先回退未完成的任务');
-  if(b.automatic)ok(p===points[0]&&base&&b.mode==='increment'&&!changes.some(c=>c.type==='冲突'||virtual(c.rel)),'需要手动确认');
+  if(b.automatic)ok((gate||p===points[0])&&base&&b.mode==='increment'&&!manualOnly,'需要手动确认');
   const work=changes.filter(c=>c.type!=='保留'&&(c.type!=='冲突'||b.resolve==='source'));
   ok(['source','local'].includes(b.resolve)||!changes.some(c=>c.type==='冲突'),'请选择冲突处理方式');
   await prepare();
@@ -231,15 +264,29 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   if(task){task.stage=2;task.done=0;task.total=work.reduce((n,c)=>n+(src.get(c.rel)?.size||1),0);}
   for(const {rel} of work){
    const i=src.get(rel);
-   const after=i?await ingest(rel,'暂存',download(i),i,true,n=>{if(task)task.done+=n;}):null;
+   let after=i?await ingest(rel,'暂存',download(i),i,true,n=>{if(task)task.done+=n;}):null;
    if(after&&(virtual(rel)||rel.endsWith('.json')))validate(rel,await material(after));
    const before=await fromDisk(rel,'回退');
    ok(before?.hash===dst.get(rel)?.hash,'预览后文件有变动 · '+rel);
+   // Legacy whole-settings imports must keep extension keys unique to this device.
+   // Stage the actual merged bytes so rollback checks the hash of what we wrote.
+   if(rel==='@extensions'&&before&&after){
+    const left=JSON.parse(await material(before)).extension_settings??{};
+    const right=JSON.parse(await material(after)).extension_settings??{};
+    for(const value of [left,right])ok(value&&typeof value==='object'&&!Array.isArray(value),'扩展设置格式异常');
+    const merged={...left,...right};
+    delete merged.regex;delete merged.regex_presets;
+    after=await add(rel,Buffer.from(JSON.stringify({extension_settings:merged})),'暂存',true);
+   }
    rows.push({rel,before,after});
   }
   if(task)task.stage=4;
   await space(root,rows.reduce((n,r)=>n+(r.after?.size||0),0));
   ok(fingerprint(live)===fingerprint(await inventory(keys)),'下载期间目标发生变化');
+  if(gate){
+   await gate.fence();
+   ok(fingerprint(live)===fingerprint(await inventory(keys)),'等待接力期间目标已变化');
+  }
   if(rows.length){
    db.undo={at:Date.now(),pending:true,rows,bases:db.bases||{}};await save();
   }
@@ -251,5 +298,5 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   }catch(e){if(rows.length)await undo();throw e;}
   return {changed:rows.length};
  }
- return {local,remote,record};
+ return {local,remote,record,verify:async p=>ok(fingerprint(await inventory(p.keys))===fingerprint(p.files),'上传期间文件已变化，请重新保存')};
 }

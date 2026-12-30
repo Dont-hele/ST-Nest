@@ -1,3 +1,4 @@
+import {scriptRows} from './relay.mjs';
 import {migration,reserved} from './migration.mjs';
 import {stop as stopCloud,protectedItem,update as updateCloud} from './cloud.mjs';
 // Local-only file history. Only paths from authenticated indexes may be restored.
@@ -16,6 +17,9 @@ const defaults=['chats','group chats'];
 const fields={
  '@personas':['power_user.personas','power_user.persona_descriptions','power_user.default_persona'],
  '@regex':['extension_settings.regex','extension_settings.regex_presets'],
+ '@model':['main_api','openai_settings.chat_completion_source','openai_settings.openai_model','openai_settings.temperature','openai_settings.top_p','openai_settings.pres_pen','openai_settings.freq_pen','openai_settings.openai_max_tokens','openai_settings.openai_max_context'],
+ '@preset':['openai_settings.preset_settings_openai'],
+ '@world':['world_info.globalSelect'],
  '@extensions':['extension_settings']
 };
 const special='.st-bainiaodata/storage-v1/records';
@@ -67,11 +71,12 @@ export function stopTime(scope){
 }
 export function stopAll(){for(const scope of live.keys())stopTime(scope);stats.clear();}
 export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat:ok,space,exclusive,base}){
- const valid=k=>typeof k==='string'&&(allowed(k)||Object.hasOwn(fields,k));
+ const script=k=>typeof k==='string'&&(/^@script:[\w-]{1,128}$/.test(k)||/^@enabled:[\p{L}\p{N}_. -]{1,160}$/u.test(k));
+ const valid=k=>script(k)||typeof k==='string'&&(allowed(k)||Object.hasOwn(fields,k));
  const kind=r=>r.startsWith(special+'/')?special:r.split('/')[0];
  function permit(rel){
   const k=kind(rel);
-  return Object.hasOwn(fields,rel)||allowed(k)&&portable(rel)&&!blockedFile(path.basename(rel))
+  return script(rel)||Object.hasOwn(fields,rel)||allowed(k)&&portable(rel)&&!blockedFile(path.basename(rel))
     &&(!defaults.includes(k)||rel.endsWith('.jsonl'))&&!rel.split('/').slice(1).some(x=>x.startsWith('.'));
  }
  const init=()=>({v:1,opts:{history:false,auto:false,keys:defaults,backup:defaults,days:30,cap:0,minutes:15,cloudDays:0,background:false},items:[],rounds:[],seen:{},last:0});
@@ -216,7 +221,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
   }
   async function fromDisk(rel,reason,onBytes,checkChat=true,visitRow){
    ok(permit(rel));
-   if(Object.hasOwn(fields,rel)){
+   if(script(rel)||Object.hasOwn(fields,rel)){
     const b=await current(rel);if(!b)return null;
     onBytes?.(b.length);
     return reason?add(rel,b,reason,true):{rel,hash:sha(b),size:b.length};
@@ -248,7 +253,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
   }
   async function current(rel){
    ok(permit(rel));
-   const virtual=Object.hasOwn(fields,rel);
+   const virtual=script(rel)||Object.hasOwn(fields,rel);
    let file;
    try{file=await checked(root,virtual?'settings.json':rel);}
    catch(e){if(e.code==='ENOENT')return null;throw e;}
@@ -257,6 +262,8 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    ok(mark(st)===mark(await fs.lstat(file)),'读取期间文件已变动，请重试');
    if(!virtual)return raw;
    const source=JSON.parse(raw),out={};
+   if(rel.startsWith('@enabled:'))return json(!(source.extension_settings?.disabledExtensions||[]).includes('third-party/'+rel.slice(9)));
+   if(script(rel))return json(scriptRows(source).get(rel.slice(8))||null);
    for(const field of fields[rel]){
     let value=field.split('.').reduce((x,k)=>x?.[k],source);
     if(rel==='@extensions'&&value){delete value.regex;delete value.regex_presets;}
@@ -502,6 +509,13 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
   }
   const travel=migration({root,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env:()=>env(root),task,space});
   async function action(b,job){
+   if(b.op==='timeRelayInfo'){
+    const source=await readJson(path.join(root,'settings.json'),64*MiB);
+    let scripts=[],scriptIssue=false;
+    try{scripts=[...scriptRows(source)].map(([id,x])=>({id,name:x.script.name,folder:x.folder?.name}));}
+    catch{scriptIssue=true;}
+    return {joined:!!db.relay7,scripts,scriptIssue};
+   }
    if(b.op.startsWith('timeBeacon')||b.op==='timeRollback')return travel.local(b);
    if(b.op==='internalArchive'){
     await prepare();
@@ -556,7 +570,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    return {cloudConfigured:!!db.cloud,running:job?.id===s.id,opts:db.opts,dir,custom,last:db.last,checked:db.checked,count:db.items.length,added:db.added,skipped:db.skipped,over:db.over,bytes:db.bytes,issue:job?.issue||job?.watchIssue};
   }
-  return {db,dir,unpack,travel,commit:async()=>{await prepare();await save();},
+  return {db,dir,unpack,travel,valid,commit:async()=>{await prepare();await save();},
    recover:async(i,source)=>{
     await prepare();const v=publish(await ingest(i.rel,'云端找回',source,i,!i.favorite));
     v.pin=true;v.fromDrive=true;v.favorite=!!i.favorite;await save();return {id:v.id};

@@ -10,7 +10,7 @@ const write=(rel,v)=>{fs.mkdirSync(path.dirname(root+'/'+rel),{recursive:true});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  fs.mkdirSync(plugin,{recursive:true});
- for(const file of ['fingerprint.mjs','feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
+ for(const file of ['guardian.mjs','relay.mjs','fingerprint.mjs','feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
  fs.writeFileSync(app+'/package.json',JSON.stringify({version:process.env.ST_TEST_VERSION||'1.19.0'}));
  const routes={};const nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
  await nest.init({post:(route,fn)=>routes[route]=fn});
@@ -146,6 +146,65 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  const size=files.size;await push();assert.equal(files.size,size);
  for(const f of files.values())if(f.raw)for(const text of [v.ticket,password,v.recovery,'original-secret','alpha.jsonl','private-name','fixture-token'])assert(!f.raw.includes(text));
  const remote=(await call('driveList')).folders[0].id;
+ if(process.env.NEST_SEVEN){
+
+  const original=Drive.prototype.get;
+  Drive.prototype.get=async key=>{if(!files.has(key))throw Error('drive404');return original(key);};
+  const list=Drive.prototype.list;
+  Drive.prototype.list=async function(parent){
+   this.request=async(url,o)=>{
+    if(url.includes('generateIds'))return Response.json({ids:[crypto.randomUUID()]});
+    const meta=JSON.parse(o.body.toString('latin1').split('\r\n\r\n')[1].split('\r\n')[0]);
+    const boundary=o.headers['Content-Type'].split('boundary=')[1];
+    const raw=o.body.subarray(o.body.indexOf('application/octet-stream\r\n\r\n')+28,-Buffer.byteLength('\r\n--'+boundary+'--\r\n'));
+    if(files.has(meta.id))throw Error('drive409');
+    const f=await this.put(meta.parents[0],meta.name,raw,meta.id);
+    return Response.json({id:f.id,sha256Checksum:f.sha256Checksum});
+   };
+   return list(parent);
+  };
+  let head;
+  const relay=async(cmd,extra={})=>{
+   const state=await call('cloudRelay',{cmd,head,...extra});head=state.head;return state;
+  };
+  const phone=auth.id;
+  await call('lock');const pc=tmp+'/pc';fs.mkdirSync(pc);activeRoot=pc;delete auth.id;
+  auth.token=(await request('scan')).data.token;auth.id=(await request('bind',{state:'new',name:'pc'})).data.id;
+  const pcId=auth.id;
+  await authorize();await call('driveJoin',{remote,recovery:v.recovery});
+  auth.handle=(await call('unlock',{password})).handle;
+  await call('cloudSettings',prefs);await call('lock');
+  async function use(rootPath,device){
+   activeRoot=rootPath;auth.token=(await request('scan')).data.token;auth.id=device;
+   auth.handle=(await call('unlock',{password})).handle;
+   await call('cloudSettings',prefs);
+  }
+  const setup=(dir,which)=>{
+   fs.mkdirSync(dir+'/extensions/sample',{recursive:true});
+   fs.writeFileSync(dir+'/extensions/sample/manifest.json','{"version":"1"}');
+   fs.writeFileSync(dir+'/settings.json',JSON.stringify({private:which,extension_settings:{disabledExtensions:which==='phone'?['third-party/sample']:['third-party/other'],tavern_helper:{script:{scripts:[{type:'script',id:which,content:which},...(which==='phone'?[{type:'script',id:'shared',content:'shared-content'}]:[])]}}}}));
+  };
+  setup(root,'phone');setup(pc,'pc');
+  await use(root,phone);
+  assert((await relay('create',{settings:{members:[phone,pcId],preset:{name:'test',keys:['chats']},addons:['用户/sample'],scripts:['shared']}})).joined);
+  assert((await relay('enter')).ready);
+  const released=await relay('release');assert(!released.owner&&released.ref.point);
+  await call('lock');await use(pc,pcId);
+  await relay('status');await relay('join',{confirm:true});await relay('enter');
+  const {plan}=await relay('pull');assert(!plan.baseline);
+  await relay('resolve',{confirm:true,planToken:plan.token,resolve:'source'});
+  assert.equal(fs.readFileSync(pc+'/'+chat,'utf8'),log('original-secret'));
+  const local=JSON.parse(fs.readFileSync(pc+'/settings.json'));
+  assert.equal(local.private,'pc');
+  assert.deepEqual(local.extension_settings.tavern_helper.script.scripts.map(x=>x.id),['pc','shared']);
+  assert.deepEqual(local.extension_settings.disabledExtensions,['third-party/other','third-party/sample']);
+  fs.writeFileSync(pc+'/'+chat,log('pc-new'));
+  await relay('release');await call('lock');await use(root,phone);
+  await relay('status');await relay('enter');assert.equal((await relay('pull')).changed,1);
+  assert.equal(fs.readFileSync(root+'/'+chat,'utf8'),log('pc-new'));
+  assert(![...files.values()].some(f=>f.raw?.includes('pc-new')));
+  await nest.exit();global.fetch=localFetch;console.log('PASS encrypted phone → PC → phone, first-use review and incremental handoff');return;
+ }
  if(process.env.NEST_LARGE){
   const large='chats/sample/large.jsonl',target=Math.round(109.38*1024*1024);
   function fill(file,letter){

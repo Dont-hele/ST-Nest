@@ -11,7 +11,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.6.4';
+const version='0.1.0-alpha.7';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -313,7 +313,34 @@ async function exclusive(fn){
 const cryptoVault=vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base,env:root=>envs.get(root)});
 const envs=new Map();
 let busy=false;
-const tickets=new Map();
+// Called only by the local child after the old process has exited.
+export async function tail(job){
+ const {root,scope,id,device,key,head}=job;
+ const loc=await location(root);
+ requireThat(loc.scope===scope&&loc.device.id===device&&key.length===32);
+ const lock=path.join(loc.vault,'guard7.lock');
+ const fd=await fs.open(lock,'wx',0o600);
+ try{
+  await fd.writeFile(String(process.pid));
+  if(job.generation!==(await readJson(path.join(loc.vault,'guard7.json')))?.generation)return;
+  const fresh=await scan(root);envs.set(root,{host:fresh.host,addons:fresh.addons});
+  await cryptoVault.finish(root,loc,{id,key},head);
+ }finally{await fd.close();await fs.unlink(lock);}
+}
+
+const generation=randomUUID(),tickets=new Map();
+async function ready(loc){
+ const file=path.join(loc.vault,'guard7.lock');
+ if(await stat(file)){
+  const pid=Number(await fs.readFile(file,'utf8'));
+  requireThat(Number.isSafeInteger(pid)&&pid>0,'守巢正在准备收尾');
+  try{process.kill(pid,0);requireThat(false,'守巢正在收尾，稍后再试');}
+  catch(e){if(e.code!=='ESRCH')throw e;await fs.unlink(file);}
+ }
+ const pin=path.join(loc.vault,'guard7.json');
+ if((await readJson(pin))?.generation!==generation)await atomic(pin,{generation});
+ loc.generation=generation;
+}
 export async function init(router){
  router.post('/status',(req,res)=>{
   res.set('Cache-Control','no-store');
@@ -346,11 +373,12 @@ export async function init(router){
     const b=req.body||{},root=await fs.realpath(req.user.directories.root);
     requireThat(root!==path.parse(root).root&&root!==path.resolve(base));
     const loc=await location(root);
+    if(loc.device.state==='bound')await ready(loc);
     if(op==='scan'){
      const data=await scan(root);envs.set(root,{host:data.host,addons:data.addons});
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));
@@ -358,13 +386,20 @@ export async function init(router){
     requireThat(loc.device.state==='bound'&&b.id===loc.device.id,'请重新确认设备身份');
     if(op==='vault'){
      requireThat(req.secure||['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress),'请通过本机或 HTTPS 使用加密仓库');
+     if(b.op==='prepareUpdate'){
+      requireThat(cryptoVault.valid(loc.scope,b)&&b.confirm===true&&process.platform==='win32'&&['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress),'仅限已解锁的 Windows 本机');
+      requireThat(!driveState(loc.scope).active&&!signal(loc.scope).active,'请等待备份完成');
+      try{(await import('./updater.mjs')).scheduleUpdate();}
+      catch{requireThat(false,'请核对原生 BAT、跟踪分支和源码修改，或已有更新等待中。已保留文件。');}
+      return res.json({waiting:true});
+     }
      if(['storeMove','storeClean','storeInfo'].includes(b.op)){
       requireThat(cryptoVault.valid(loc.scope,b),'请先解锁仓库');
       if(b.op==='storeInfo')return res.json({dir:loc.vault,old:loc.prior?.old});
       requireThat(['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress),'请在本机迁移');
       const result=await relocate(root,loc,b);tickets.delete(root);return res.json(result);
      }
-     if(['cloudApply','cloudPlan','timeBeaconCreate'].includes(b.op)){
+     if(['cloudApply','cloudPlan','timeBeaconCreate'].includes(b.op)||b.op==='cloudRelay'&&['release','publish','pull','preview','resolve'].includes(b.cmd)){
       const fresh=await scan(root);envs.set(root,{host:fresh.host,addons:fresh.addons});
      }
      const out=await cryptoVault.run(root,loc,b,res);

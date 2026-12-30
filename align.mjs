@@ -105,10 +105,10 @@ try{
   assert(Boolean(d.local)===fs.existsSync(dest),'扩展目录已变化，请重新比较');
   if(d.local){
    const now=await inspectGit(dest);
-   assert(now.state===d.local.state&&now.revision===d.local.revision&&now.source===canonical(d.local.source),'扩展状态已变化，请重新比较');
+   assert(now.branch===d.local.branch&&now.state===d.local.state&&now.revision===d.local.revision&&now.source===canonical(d.local.source),'扩展状态已变化，请重新比较');
   }
   if(!r){
-   if(fs.existsSync(dest)&&await ask('将本机独有的 '+label+' 移至同级隐藏备份？'))fs.renameSync(dest,path.join(parent,'.nest-'+randomUUID()));
+   console.log('保留本机独有扩展',label);
    continue;
   }
   if(direct&&!d.consent){console.log('未单独授权，跳过');continue;}
@@ -120,7 +120,10 @@ try{
   if(direct){assert(box&&fs.realpathSync(box)===box);copy(safe(box,[scope,id]),temp);}
   else{
    assert(repo&&/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(r.revision));
-   git(parent,'clone','--no-checkout','--','https://'+repo+'.git',temp);
+   const branch=d.local?.branch??r.branch;
+   assert(branch&&branch!=='nest-aligned'&&!branch.startsWith('-'),'请先在齐羽手动选择真实的远程分支');
+   git(parent,'check-ref-format','--branch',branch);
+   git(parent,'clone','--no-checkout','--single-branch','--branch',branch,...(plan.target==='latest'?['--depth','1']:[]),'--','https://'+repo+'.git',temp);
    const ref=plan.target==='latest'?'HEAD':r.revision;
    let sha;
    try{sha=git(temp,'rev-parse','--verify',ref+'^{commit}');}
@@ -130,7 +133,8 @@ try{
     git(temp,'fetch','--no-tags','https://'+other+'.git',ref);
     sha=git(temp,'rev-parse','--verify',ref+'^{commit}');
    }
-   git(temp,'checkout','-B','nest-aligned',sha);
+   assert(git(temp,'rev-parse','refs/remotes/origin/'+branch)===sha,'远端分支已变化，请重新扫描');
+   git(temp,'checkout',branch);
   }
   assert(fs.lstatSync(path.join(temp,scope==='后端'?'package.json':'manifest.json')).isFile());
   }catch(e){fs.rmSync(temp,{force:true,recursive:true});throw e;}

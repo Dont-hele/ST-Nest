@@ -27,6 +27,7 @@ export async function inspectGit(dir,command=run){
    const sha=await command(dir,'rev-parse','--show-prefix','HEAD');
    if(!/^([a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha))return {...result,state:'broken',reason:'无有效提交'};
    result.revision=sha;
+   result.branch=await command(dir,'branch','--show-current');
    const changes=await command(dir,'status','--porcelain','--untracked-files=normal');
    result.dirty=!!changes;result.state=changes?'dirty':'clean';
    try{result.source=origin(await command(dir,'config','--local','--get','remote.origin.url'));}
