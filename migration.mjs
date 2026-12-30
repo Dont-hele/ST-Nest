@@ -1,0 +1,212 @@
+// A beacon is an authenticated live inventory, independent of history retention.
+import fs from 'node:fs';
+import path from 'node:path';
+import {randomUUID,createHash} from 'node:crypto';
+const hash=b=>createHash('sha256').update(b).digest('hex');
+const digest=v=>hash(JSON.stringify(v));
+const fold=s=>s.normalize('NFC').toLowerCase();
+const brief=({files,env,...v})=>({...v,count:files.length,bytes:files.reduce((n,i)=>n+i.size,0)});
+export const reserved=db=>[...(db.beacons||[]).flatMap(x=>x.files),...(db.undo?.rows||[]).flatMap(x=>[x.before,x.after].filter(Boolean))];
+function compare(local,remote,ignore){
+ const key=i=>i.scope+'/'+i.id;
+ const map=e=>new Map(e.addons.map(i=>[key(i),i]));
+ const l=map(local),r=map(remote),diff=[];
+ for(const id of new Set([...l.keys(),...r.keys()])){
+  if(ignore.includes(id))continue;
+  const a=l.get(id),b=r.get(id);
+  if(!a||!b||a.version!==b.version||a.code===null||a.code!==b.code||a.revision&&b.revision&&(a.source!==b.source||a.revision!==b.revision))diff.push({id,local:a,remote:b});
+ }
+ const a=local.host.version,b=remote.host.version;
+ const order=a.localeCompare(b,'en',{numeric:true});
+ return {local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:a!==b||a==='未知'||!!diff.length};
+}
+export function migration({root,db,ok,valid,kind,permit,fields,current,add,material,save,prepare,parseChat,env,task,space}){
+ const opts=db.beaconOpts||{auto:true,exit:true,follow:true,keys:[],presets:[]};
+ const keysOf=keys=>{
+  ok(Array.isArray(keys)&&keys.length&&keys.length<=48&&keys.every(valid),'请选择有效范围');
+  return [...new Set(keys)].sort();
+ };
+ const virtual=r=>Object.hasOwn(fields,r);
+ function validate(rel,data){
+  ok(permit(rel));
+  if(['chats','group chats'].includes(kind(rel)))parseChat(data);
+  if(virtual(rel)||rel.endsWith('.json'))JSON.parse(data);
+ }
+ async function inventory(keys,store=false){
+  const files=[],paths=new Map();
+  async function visit(rel){
+   const bytes=await current(rel);ok(bytes,'文件变化，请重试');
+   validate(rel,bytes);
+   const i={rel,hash:hash(bytes),size:bytes.length};
+   files.push(store?await add(rel,bytes,'航标',true):i);
+   if(task){task.count++;task.files++;task.total+=bytes.length;task.done+=bytes.length;}
+  }
+  async function walk(rel){
+   const dir=path.join(root,rel);
+   for(const e of await fs.promises.readdir(dir,{withFileTypes:true})){
+    if(e.name.startsWith('.'))continue;
+    const p=rel+'/'+e.name;
+    ok(!e.isSymbolicLink()&&(e.isFile()||e.isDirectory()),'含链接或特殊文件，请先移出范围');
+    if(e.isDirectory())await walk(p);
+    else if(permit(p))await visit(p);
+    else ok(['chats','group chats'].includes(kind(p))&&!p.endsWith('.jsonl'),'存在敏感文件或不兼容路径，请缩小范围');
+   }
+  }
+  for(const k of keys){
+   if(virtual(k)){await visit(k);continue;}
+   let p=root,missing=false;
+   for(const seg of k.split('/')){
+    p=path.join(p,seg);const st=fs.lstatSync(p,{throwIfNoEntry:false});
+    if(!st){missing=true;break;}ok(st.isDirectory(),'目录包含链接');
+   }
+   if(!missing)await walk(k);
+  }
+  files.sort((a,b)=>a.rel<b.rel?-1:1);
+  for(const f of files){ok(!paths.has(fold(f.rel)),'存在同名文件');paths.set(fold(f.rel),f.rel);}
+  return files;
+ }
+ const fingerprint=files=>digest(files.map(i=>[i.rel,i.hash]));
+ async function record(name='',trigger='manual'){
+  if(trigger!=='manual'&&!opts[trigger])return;
+  const keys=keysOf(opts.follow?(db.opts.auto?db.opts.backup:db.opts.keys):opts.keys);
+  await prepare();
+  const files=await inventory(keys,true);
+  ok(files.length||db.beacons?.length,'未找到可迁徙文件，请先核对所选范围');
+  const stamp=fingerprint(files);
+  ok(stamp===fingerprint(await inventory(keys)),'记录期间内容发生变化，请重试');
+  const environment=env(),signature=digest([keys,stamp,environment]);
+  const list=db.beacons||[];
+  if(!name&&list[0]?.signature===signature)return brief(list[0]);
+  const point={id:randomUUID(),at:Date.now(),name,keys,files,signature,env:environment};
+  db.beacons=[point,...list.filter((p,i)=>p.name||i<9)];
+  await save();return brief(point);
+ }
+ // Recheck each destination synchronously immediately before replacing it.
+ function write(rel,expected,data){
+  ok(permit(rel));
+  let file=root,source;
+  if(virtual(rel)){
+   file=path.join(root,'settings.json');
+   const st=fs.lstatSync(file);ok(st.isFile()&&st.nlink===1);
+   source=JSON.parse(fs.readFileSync(file));
+   const prev={},next=JSON.parse(data);
+   for(const field of fields[rel]){
+    let obj=source;const parts=field.split('.'),key=parts.pop();
+    for(const part of parts)obj=obj[part]??={};
+    const old=obj[key];
+    if(old!==undefined)prev[field]=old;
+    if(rel==='@extensions'){
+     if(old!==undefined){prev[field]={...old};delete prev[field].regex;delete prev[field].regex_presets;}
+     if(!Object.hasOwn(next,field)&&!old?.regex&&!old?.regex_presets)delete obj[key];
+     else obj[key]={...next[field],regex:old?.regex,regex_presets:old?.regex_presets};
+    }else if(Object.hasOwn(next,field))obj[key]=next[field];else delete obj[key];
+   }
+   ok(hash(JSON.stringify(prev))===expected,'设置已变化');
+   data=Buffer.from(JSON.stringify(source,null,4));
+  }else{
+   const parts=rel.split('/'),leaf=parts.pop();
+   for(const part of parts){
+    file=path.join(file,part);
+    if(!fs.existsSync(file))fs.mkdirSync(file,{mode:0o700});
+    ok(fs.lstatSync(file).isDirectory());
+   }
+   file=path.join(file,leaf);
+   const st=fs.lstatSync(file,{throwIfNoEntry:false});
+   ok(st?st.isFile()&&st.nlink===1&&hash(fs.readFileSync(file))===expected:!expected,'目标文件已变化');
+  }
+  if(!data){fs.unlinkSync(file);return;}
+  const temp=path.join(path.dirname(file),'.nest-'+randomUUID());
+  const fd=fs.openSync(temp,'wx',0o600);
+  try{try{fs.writeFileSync(fd,data);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.renameSync(temp,file);}
+  finally{fs.rmSync(temp,{force:true});}
+ }
+ async function undo(){
+  const u=db.undo;ok(u,'暂无回退点');
+  for(const {rel,before,after} of u.rows){
+   const now=await current(rel),h=now&&hash(now);
+   ok(h===(before?.hash||null)||h===(after?.hash||null),'回退时检测到新编辑，保留现场');
+   if(before)await material(before);
+  }
+  u.pending=true;await save();
+  for(const {rel,before,after} of [...u.rows].reverse()){
+   const now=await current(rel),h=now&&hash(now);
+   if(h===(before?.hash||null))continue;
+   ok(h===(after?.hash||null),'回退时检测到新编辑，已暂停，请保留回退点');
+   write(rel,h,before?await material(before):null);
+  }
+  db.bases=u.bases;delete db.undo;await save();return {ok:true};
+ }
+ async function local(b){
+  if(b.op==='timeRollback')return undo();
+  if(b.op==='timeBeaconSave'){
+   const o=b.options;ok(Array.isArray(o.presets)&&o.presets.length<=30);
+   db.beaconOpts={auto:!!o.auto,exit:!!o.exit,follow:!!o.follow,keys:o.follow?[]:keysOf(o.keys),
+    presets:o.presets.map(p=>({name:String(p.name).slice(0,48),keys:keysOf(p.keys)}))};
+   await prepare();await save();return {ok:true};
+  }
+  if(b.op==='timeBeaconCreate')return record(String(b.name||'').trim().slice(0,48));
+  return {opts,keys:db.opts.auto?db.opts.backup:db.opts.keys,points:(db.beacons||[]).map(brief),undo:db.undo&&{at:db.undo.at,count:db.undo.rows.length,pending:db.undo.pending}};
+ }
+ async function remote(b,m,download){
+  const points=m.beacons||[];
+  if(b.op==='cloudBeacons')return {device:m.device,points:points.map(brief)};
+  const p=points.find(x=>x.id===b.point);ok(p,'航标已更新，请重新选择');
+  const keys=keysOf(b.keys);ok(keys.every(k=>p.keys.includes(k)));
+  ok(Array.isArray(b.ignore||[])&&(b.ignore||[]).every(i=>typeof i==='string'));
+  const alignment=compare(env(),p.env,b.ignore||[]);
+  const src=new Map(),names=new Map();
+  ok(digest([p.keys,fingerprint(p.files),p.env])===p.signature,'航标清单不完整');
+  for(const f of p.files){
+   if(!keys.includes(kind(f.rel)))continue;
+   ok(permit(f.rel)&&!names.has(fold(f.rel))&&/^[a-f0-9]{64}$/.test(f.hash));
+   src.set(f.rel,f);names.set(fold(f.rel),f.rel);
+  }
+  const live=await inventory(keys),dst=new Map(live.map(i=>[i.rel,i]));
+  for(const i of live)ok(!names.has(fold(i.rel))||names.get(fold(i.rel))===i.rel,'跨平台文件名冲突');
+  const baseId=digest([m.device.id,keys]),base=db.bases?.[baseId],changes=[];
+  ok(['keep','mirror','increment'].includes(b.mode));
+  for(const rel of new Set([...src.keys(),...dst.keys()])){
+   const a=dst.get(rel)?.hash,c=src.get(rel)?.hash,prior=base?.[rel];
+   if(a===c)continue;
+   let type=!a?'新增':!c?'移入回退点':'覆盖';
+   if(!c&&b.mode==='keep')type='保留';
+   if(b.mode==='increment'){
+    if(c===prior)type='保留';
+    else if(a!==prior)type='冲突';
+   }
+   changes.push({rel,type});
+  }
+  const token=digest([p.signature,baseId,b.mode,alignment,fingerprint(live),changes,db.undo?.at]);
+  if(b.op==='cloudPlan')return {token,alignment,changes,baseline:!!base};
+  ok(b.op==='cloudApply'&&token===b.token6,'预览已过期，请重新比较');
+  ok(!alignment.blocked,'请先完成齐羽并重新扫描');
+  ok(!db.undo?.pending,'请先回退未完成的任务');
+  if(b.automatic)ok(p===points[0]&&base&&b.mode==='increment'&&!changes.some(c=>c.type==='冲突'||virtual(c.rel)),'需要手动确认');
+  const work=changes.filter(c=>c.type!=='保留'&&(c.type!=='冲突'||b.resolve==='source'));
+  ok(['source','local'].includes(b.resolve)||!changes.some(c=>c.type==='冲突'),'请选择冲突处理方式');
+  await prepare();
+  const rows=[];
+  if(task){task.stage=2;task.done=0;task.total=work.reduce((n,c)=>n+(src.get(c.rel)?.size||1),0);}
+  for(const {rel} of work){
+   if(task)task.done+=src.get(rel)?.size||1;
+   const i=src.get(rel),bytes=i?await download(i):null;
+   if(i){ok(bytes.length===i.size&&hash(bytes)===i.hash);validate(rel,bytes);}
+   const old=await current(rel);ok((old?hash(old):undefined)===dst.get(rel)?.hash,'预览后文件有变动');
+   rows.push({rel,before:old?await add(rel,old,'回退',true):null,after:i?await add(rel,bytes,'暂存',true):null});
+  }
+  if(task)task.stage=4;
+  await space(root,rows.reduce((n,r)=>n+(r.after?.size||0),0));
+  ok(fingerprint(live)===fingerprint(await inventory(keys)),'下载期间目标发生变化');
+  if(rows.length){
+   db.undo={at:Date.now(),pending:true,rows,bases:db.bases||{}};await save();
+  }
+  try{
+   for(const r of rows)write(r.rel,r.before?.hash,r.after?await material(r.after):null);
+   db.bases={...db.bases,[baseId]:Object.fromEntries([...src].map(([k,v])=>[k,v.hash]))};
+   if(rows.length)db.undo.pending=false;
+   await save();
+  }catch(e){if(rows.length)await undo();throw e;}
+  return {changed:rows.length};
+ }
+ return {local,remote,record};
+}

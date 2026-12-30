@@ -1,3 +1,4 @@
+import {migration,reserved} from './migration.mjs';
 import {stop as stopCloud,protectedItem,update as updateCloud} from './cloud.mjs';
 // Local-only file history. Only paths from authenticated indexes may be restored.
 import fs from 'node:fs/promises';
@@ -143,7 +144,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    for(const id of item.parts)buffers.push(await unpack(id,await read(object(id),block+4096)));
    const bytes=Buffer.concat(buffers);ok(sha(bytes)===item.hash,'内容校验失败');return bytes;
   }
-  async function add(rel,bytes,reason){
+  async function add(rel,bytes,reason,privateCopy=false){
    ok(permit(rel)&&bytes.length<=max);
    const hash=sha(bytes);
    const previous=db.items.findLast(i=>!i.favorite&&!i.fromDrive&&i.rel===rel);
@@ -166,7 +167,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     parts.push(id);
    }
    const item={rel,at:stamp(),id:uid(),hash,parts,size:bytes.length,reason};
-   db.items.push(item);return item;
+   if(!privateCopy)db.items.push(item);return item;
   }
   async function current(rel){
    ok(permit(rel));
@@ -190,7 +191,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
   async function prune(){
    const {days,cap}=db.opts,cut=days?stamp()-days*86400000:0;
    const counts=new Map(),sizes=new Map();let size=0;
-   for(const item of db.items)for(const id of item.parts){
+   for(const item of [...db.items,...reserved(db)])for(const id of item.parts){
     if(!counts.has(id)){
      const st=await stat(object(id));ok(st?.isFile()&&st.nlink===1,'缺少备份块，已暂停清理');
      sizes.set(id,st.size);size+=st.size;
@@ -269,6 +270,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    db.skipped=skipped;db.checked=stamp();db.added=db.items.length-before;
    if(periodic||manual||checkpoint)await prune();else await save();
+   if(checkpoint&&!skipped&&!manual)await travel.record('','auto');
    if(task){
     const saved=JSON.parse(reveal(await read(index,64*MiB),'catalog'));
     ok(saved.checked===db.checked&&saved.items.length===db.items.length,'历史索引复核失败');
@@ -388,7 +390,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    if(dest===dir)return;
    ok(!(await stat(dest))&&!dest.startsWith(root+path.sep)&&!dest.startsWith(dir+path.sep),'目标目录已存在或重叠，请选择空位置');
    await prepare();
-   const names=['catalog',...new Set(db.items.flatMap(i=>i.parts.map(id=>id+'.obj')))];
+   const names=['catalog',...new Set([...db.items,...reserved(db)].flatMap(i=>i.parts.map(id=>id+'.obj')))];
    await destination(folder,input,true);
    try{
     for(const name of names){
@@ -400,7 +402,9 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     await atomic(pointer,{path:seal(Buffer.from(input),'location').toString('base64')});
    }catch(e){await fs.rm(dest,{recursive:true,force:true});throw e;}
   }
+  const travel=migration({root,db,ok,valid,kind,permit,fields,current,add,material,save,prepare,parseChat,env:()=>env(root),task,space});
   async function action(b,job){
+   if(b.op.startsWith('timeBeacon')||b.op==='timeRollback')return travel.local(b);
    if(b.op==='internalArchive'){
     parseChat(b.bytes);await prepare();
     const item=await add(b.rel,b.bytes,'加密包提取');item.pin=true;
@@ -412,7 +416,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     const next=settings(b.opts);
     if(next.auto&&(!db.opts.auto||JSON.stringify(next.backup)!==JSON.stringify(db.opts.backup)))db.last=0;
     db.opts=next;await prepare();await save();
-   }else if(b.op==='timeCapture'){await capture({manual:true});}
+   }else if(b.op==='timeCapture'){await capture({manual:true});if(b.exit&&!db.skipped)await travel.record('','exit');}
    else if(b.op==='timeList'){
     const find=String(b.query||'').slice(0,200).toLowerCase();
     const round=b.round?db.rounds.find(r=>r.id===b.round):null;
@@ -442,7 +446,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     }else if(b.op==='timeUnstar'){
      ok(item.favorite&&b.confirm===item.id);
      db.items=db.items.filter(i=>i!==item);await save();
-     const used=new Set(db.items.flatMap(i=>i.parts));
+     const used=new Set([...db.items,...reserved(db)].flatMap(i=>i.parts));
      for(const id of new Set(item.parts))if(!used.has(id))await fs.rm(object(id),{force:true});
      return {ok:true};
     }
@@ -451,7 +455,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    return {cloudConfigured:!!db.cloud,running:job?.id===s.id,opts:db.opts,dir,custom,last:db.last,checked:db.checked,count:db.items.length,added:db.added,skipped:db.skipped,over:db.over,bytes:db.bytes,issue:job?.issue||job?.watchIssue};
   }
-  return {db,dir,unpack,commit:async()=>{await prepare();await save();},
+  return {db,dir,unpack,travel,commit:async()=>{await prepare();await save();},
    recover:async(i,bytes)=>{
     ok(permit(i.rel)&&bytes.length===i.size&&sha(bytes)===i.hash,'云端内容校验失败');
     if(defaults.includes(kind(i.rel))&&!i.favorite)parseChat(bytes);
@@ -461,12 +465,12 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
  }
  async function invoke(root,loc,folder,s,b){
   const scope=loc.scope;
-  const source={timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
+  const source={timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
   const task=source?start(scope,source,b.op==='timeRestore'?4:1):null;
   let ctx;
   try{
    ctx=await context(root,folder,s,task,scope);
-   if(b.op.startsWith('cloud'))return await cloud.action(loc,folder,s,ctx,b,env(root));
+   if(b.op.startsWith('cloud')){const out=await cloud.action(loc,folder,s,ctx,b,env(root));finish(scope,task,ctx.db);return out;}
    const result=await ctx.action(b,live.get(scope));
    if(['timeArm','timeSettings','timeMove'].includes(b.op)){
     stopTime(scope);await cloud.arm(loc,folder,s,ctx.db,ctx.dir,env(root));

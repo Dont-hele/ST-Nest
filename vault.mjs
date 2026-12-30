@@ -371,7 +371,7 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   }
   throw new Notice('未知仓库操作');
  }
- return {progress:loc=>progresses.get(loc.scope)||{},async run(root,loc,b,res){
+ return {valid:(scope,b)=>!!sessions.get(scope)&&sessions.get(scope).handle===b.handle&&sessions.get(scope).id===b.box,uploading:scope=>uploads.has(scope),stop:scope=>drop(scope),progress:loc=>progresses.get(loc.scope)||{},async run(root,loc,b,res){
   const current=sessions.get(loc.scope);
   const active=current&&b.handle===current.handle?current:null;
   if(active)clearTimeout(active.timer);

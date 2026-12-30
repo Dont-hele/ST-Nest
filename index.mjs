@@ -9,7 +9,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.5.2';
+const version='0.1.0-alpha.6';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -44,6 +44,21 @@ function category(key){
 }
 function blockedFile(name){
  return /^(?:secrets\.json|\.env(?:\..*)?|credentials\.json)$|\.(?:sqlite3?|db)(?:-(?:wal|shm|journal))?$|\.(?:pem|p12|key)$/i.test(name);
+}
+// Compare code even for local extensions without Git metadata.
+async function codeHash(dir){
+ const h=createHash('sha256');
+ async function visit(p){
+  for(const n of (await fs.readdir(p)).sort()){
+   if(n.startsWith('.')||/^(node_modules|data|logs|backups)$/i.test(n))continue;
+   const f=path.join(p,n),st=await fs.lstat(f);
+   if(st.isDirectory())await visit(f);
+   else if(st.isFile()&&st.nlink===1&&/\.(?:[cm]?js|html|css|ts)$|^(manifest|package)\.json$/i.test(n)&&st.size<=8388608){
+    h.update(JSON.stringify([path.relative(dir,f).split(path.sep).join('/'),(await fs.readFile(f,'utf8')).replaceAll('\r\n','\n')]));
+   }
+  }
+ }
+ await visit(dir);return h.digest('hex');
 }
 async function scan(root, collect){
  const counts=new Map(),issues={links:0,unreadable:0,special:0},addons=[];
@@ -82,19 +97,21 @@ async function scan(root, collect){
    if(ent.isDirectory()){
     const target=path.join(dir,ent.name);
     const meta=await metadata(target,server?'package.json':'manifest.json');
-    let revision='',source='';
+    let revision='',source='',dirty=false;
     try{
      const dot=path.join(target,'.git'),st=await fs.lstat(dot);
      if(st.isDirectory()){
+      dirty=true;
       const read=async name=>{const file=path.join(dot,name),s=await fs.lstat(file);return s.isFile()&&s.size<131072?(await fs.readFile(file,'utf8')).trim():'';};
       const head=await read('HEAD'),ref=head.match(/^ref: (refs\/heads\/[a-z0-9._/-]+)$/i);
       const value=ref&&!ref[1].includes('..')?await read(ref[1]):head;
       if(/^[0-9a-f]{40,64}$/i.test(value))revision=value.slice(0,12);
       const repo=(await read('config')).match(/url\s*=\s*[^\s]*github\.com[/:]([\w.-]+\/[\w.-]+)/i);
       if(repo)source=repo[1].replace(/\.git$/,'');
+      if(revision&&source)dirty=!!(await promisify(execFile)('git',['--no-optional-locks','-c','core.fsmonitor=false','status','--porcelain','--untracked-files=normal'],{cwd:target,timeout:3500,windowsHide:true})).stdout.trim();
      }
     }catch{}
-    addons.push({scope,id:ent.name,version:clean(meta?.version)||'未知',revision,source});
+    addons.push({scope,id:ent.name,version:clean(meta?.version)||'未知',revision,source,dirty,code:await codeHash(target).catch(()=>null)});
    }else if(server&&ent.isFile()&&/\.m?js$/i.test(ent.name))addons.push({scope,id:ent.name,version:'未知'});
   }
  }
@@ -142,19 +159,68 @@ async function atomic(p,obj){
  await fs.writeFile(tmp,JSON.stringify(obj),{flag:'wx',mode:0o600});
  await fs.rename(tmp,p);
 }
+async function safeFolder(input,create=false){
+ requireThat(typeof input==='string'&&path.isAbsolute(input)&&!/^[/\\]{2}/.test(input)&&!input.includes('\0'),'请选择本机绝对路径');
+ const dest=path.resolve(input),prefix=path.parse(dest).root;
+ requireThat(dest!==prefix,'请选择专用文件夹');
+ let p=prefix;
+ for(const part of dest.slice(prefix.length).split(path.sep)){
+  p=await directory(p,part,create);
+  requireThat((await stat(p))?.isDirectory(),'找不到归巢目录，请检查磁盘');
+ }
+ return p;
+}
+async function manifest(dir){
+ const files=[];
+ async function walk(p){
+  for(const name of (await fs.readdir(p)).sort()){
+   const f=path.join(p,name),s=await stat(f);
+   if(s.isDirectory())await walk(f);
+   else{
+    requireThat(s.isFile()&&s.nlink===1,'发现特殊文件，请手动检查');
+    files.push([path.relative(dir,f),s.size,await digest(f)]);
+   }
+  }
+ }
+ await walk(dir);return hash(JSON.stringify(files));
+}
+async function relocate(root,loc,b){
+ const {scope,vault,pointer,prior}=loc;
+ requireThat(!driveState(scope).active&&!signal(scope).active,'请等待当前任务完成');
+ requireThat(b.confirm===true&&!cryptoVault.uploading(scope),'请先完成导入并确认操作');
+ cryptoVault.stop(scope);
+ if(b.op==='storeClean'){
+  requireThat(prior?.old&&prior.old!==vault&&await safeFolder(prior.old)===prior.old);
+  requireThat(await manifest(prior.old)===prior.sum,'原目录已变化，保留原件');
+  await fs.rm(prior.old,{recursive:true});
+  await atomic(pointer,{dir:vault});return {ok:true};
+ }
+ requireThat(!prior?.old,'请先处理上次保留的旧目录');
+ const requested=path.resolve(b.target||''),dest=path.join(requested,scope);
+ const inside=(a,b)=>{const r=path.relative(a,b);return !r||(!r.startsWith('..'+path.sep)&&r!=='..'&&!path.isAbsolute(r));};
+ for(const dir of [vault,root,base,path.dirname(pointer)])requireThat(!inside(dir,dest)&&!inside(dest,dir),'不可与酒馆或原存储目录重叠');
+ await safeFolder(b.target,true);
+ requireThat(!await stat(dest),'目标已有同名目录');
+ const sum=await manifest(vault);
+ await fs.mkdir(dest,{mode:0o700});
+ for(const name of await fs.readdir(vault))await fs.cp(path.join(vault,name),path.join(dest,name),{recursive:true,force:false,errorOnExist:true});
+ requireThat(await manifest(dest)===sum&&await manifest(vault)===sum,'校验失败，保留原位置');
+ await atomic(pointer,{dir:dest,old:vault,sum});return {dir:dest};
+}
 async function location(root,create=false){
  const home=await fs.realpath(os.homedir());
  const store=await directory(home,'.migratory-nest',create);
  requireThat(!store.startsWith(root+path.sep)&&root!==store&&!root.startsWith(store+path.sep),'快照目录与数据目录重叠');
  // Both the installation path and the authenticated user directory define the binding.
  const scope=hash(JSON.stringify([base,root])).slice(0,24);
- const vault=await directory(store,scope,create);
+ const pointer=path.join(store,scope+'.location'),prior=await readJson(pointer);
+ const vault=prior?await safeFolder(prior.dir):await directory(store,scope,create);
  const pin=path.join(root,marker),local=path.join(vault,'device.json');
  const tag=await readJson(pin),saved=await readJson(local);
  const bound=tag&&uuid(tag.id)&&saved?.id===tag.id&&safeName(saved?.name);
  const device=bound?{state:'bound',name:saved.name,id:saved.id,keys:Array.isArray(saved.keys)?saved.keys.filter(allowed):[],saved:saved.saved===true}:
   {state:tag||saved?'changed':'new'};
- return {vault,pin,local,device,scope};
+ return {vault,pin,local,device,scope,pointer,prior};
 }
 async function bind(root,b){
  const {pin,local,device}=await location(root,true);
@@ -302,7 +368,7 @@ export async function init(router){
      const data=await scan(root);envs.set(root,{host:data.host,addons:data.addons});
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));
@@ -310,6 +376,15 @@ export async function init(router){
     requireThat(loc.device.state==='bound'&&b.id===loc.device.id,'请重新确认设备身份');
     if(op==='vault'){
      requireThat(req.secure||['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress),'请通过本机或 HTTPS 使用加密仓库');
+     if(['storeMove','storeClean','storeInfo'].includes(b.op)){
+      requireThat(cryptoVault.valid(loc.scope,b),'请先解锁仓库');
+      if(b.op==='storeInfo')return res.json({dir:loc.vault,old:loc.prior?.old});
+      requireThat(['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress),'请在本机迁移');
+      const result=await relocate(root,loc,b);tickets.delete(root);return res.json(result);
+     }
+     if(['cloudApply','cloudPlan','timeBeaconCreate'].includes(b.op)){
+      const fresh=await scan(root);envs.set(root,{host:fresh.host,addons:fresh.addons});
+     }
      const out=await cryptoVault.run(root,loc,b,res);
      if(out!==null)res.json(['timeCapture','timeRestore','timeMove'].includes(b.op)?{...out,task42:signal(loc.scope).last}:out);
      return;

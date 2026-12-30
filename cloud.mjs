@@ -20,7 +20,10 @@ const title='index.nest5';
 const err=e=>e.message==='auth'?'请检查账号或重新授权':e.message==='integrity'?'云端校验失败':e.message==='drive403'?'请检查 Drive 空间和授权范围':'连接中断或数据异常，待重试';
 const stamp=(item,db)=>[item.id,!!item.pin,!!item.favorite,db.seen[item.rel]?.deleted||0].join(':');
 const items=db=>db.items.filter(i=>!i.fromDrive);
-const pending=j=>items(j.db).filter(i=>!j.acks.has(stamp(i,j.db)));
+const pending=j=>[
+ ...items(j.db).filter(i=>!j.acks.has(stamp(i,j.db))),
+ ...(j.db.beacons||[]).filter(p=>!j.acks.has('point:'+p.id)).map(p=>({rel:'航标 · '+(p.name||'自动'),at:p.at,size:p.files.reduce((n,i)=>n+i.size,0)}))
+];
 export function status(scope){
  const j=jobs.get(scope);
  if(!j)return {enabled:false};
@@ -38,7 +41,7 @@ export function protectedItem(scope,i,db){
 }
 export function update(scope,db,dir){
  const j=jobs.get(scope);if(!j||j.closed||!db.cloud)return;
- const mark=digest(json([db.opts.cloudDays,db.cloud.policy,db.cloud.days,items(db).map(i=>stamp(i,db))]));
+ const mark=digest(json([db.opts.cloudDays,db.cloud.policy,db.cloud.days,db.beacons?.map(p=>p.id),items(db).map(i=>stamp(i,db))]));
  j.db=db;j.dir=dir;
  if(j.mark!==mark){j.mark=mark;j.changed=now();j.first||=j.changed;}
 }
@@ -60,7 +63,7 @@ export function cloudAPI(deps){
   ok(matches.length===1,'索引缺失或重复，请先检查 Drive');
   const raw=await d.get(matches[0].id,96*1024**2);
   const doc=JSON.parse(raw);
-  ok([5,52].includes(doc.v)&&doc.h?.id===folder.name.split('-').slice(1,6).join('-'));
+  ok([5,52,6].includes(doc.v)&&doc.h?.id===folder.name.split('-').slice(1,6).join('-'));
   const read=k=>{
    const m=JSON.parse(decode(k,Buffer.from(doc.payload,'base64'),folder.name+JSON.stringify(doc.h)));
    ok(m.v===doc.v&&Array.isArray(m.items)&&m.device.id===folder.name.slice(-36));
@@ -129,7 +132,7 @@ export function cloudAPI(deps){
    const old=x?.meta||{items:[],refs:{},expired:[]};
    const byName=new Map(files.map(f=>[f.name,f])),refs={...old.refs};
    const rows=new Map(old.items.map(i=>[i.id,i])),expired=new Set(old.expired||[]);
-   const db=j.db,mark=j.mark,acks=items(db).map(i=>stamp(i,db)),t=now();
+   const db=j.db,mark=j.mark,acks=[...items(db).map(i=>stamp(i,db)),...(db.beacons||[]).map(p=>"point:"+p.id)],t=now();
    for(const i of items(db)){
     if(i.pin)expired.delete(i.id);
     if(expired.has(i.id))continue;
@@ -158,7 +161,8 @@ export function cloudAPI(deps){
     if(deadline&&deadline<=t){rows.delete(i.id);expired.add(i.id);}
     else if(deadline)wake(deadline);
    }
-   const wanted=new Set([...rows.values()].flatMap(i=>i.parts));
+   const beacons=db.beacons||[];
+   const wanted=new Set([...rows.values(),...beacons.flatMap(p=>p.files)].flatMap(i=>i.parts));
    j.total=wanted.size+1;
    // Keep old verified objects in place, including uploads interrupted before index creation.
    const packs=[];
@@ -231,9 +235,9 @@ export function cloudAPI(deps){
    for(const [part,ref] of Object.entries(refs))if(!wanted.has(part)){garbage.set(ref.id,{part,...ref});delete refs[part];}
    // A shared pack survives until its last referenced block expires.
    for(const ref of Object.values(refs))garbage.delete(ref.id);
-   const v=Object.values(refs).some(ref=>ref.pack)?52:5;
+   const v=beacons.length?6:Object.values(refs).some(ref=>ref.pack)?52:5;
    const h=header(await readJson(path.join(j.folder,'key.json')));ok(h.id===j.id);
-   const body={v,device:{id:j.device.id,name:j.device.name},at:t,env:j.env,items:[...rows.values()],refs,expired:[...expired]};
+   const body={v,beacons,device:{id:j.device.id,name:j.device.name},at:t,env:j.env,items:[...rows.values()],refs,expired:[...expired]};
    const raw=json({v,h,payload:encode(j.key,json(body),name+JSON.stringify(h)).toString('base64')});
    ok(raw.length<=96*1024**2);checkpoint();
    const meta=await d.put(folder.id,title,raw,x?.id);
@@ -304,9 +308,10 @@ export function cloudAPI(deps){
    const found=m.items.filter(i=>!!i.trash===!!b.trash&&i.rel.toLowerCase().includes(q)).sort((a,b)=>b.at-a.at);
    return {device:m.device,at:m.at,env:m.env,total:found.length,items:found.slice(offset,offset+25).map(({id,at,size,rel,trash,pin})=>({id,at,size,rel,trash,pin}))};
   }
-  ok(b.op==='cloudRecover');
-  const item=m.items.find(i=>i.id===b.entry);ok(item&&item.parts.length<=385&&item.size<=96*1024**2);
-  const chunks=[];let cachedId,cached;
+  let cachedId,cached;
+  async function download(item){
+  ok(item&&item.parts.length<=385&&item.size<=96*1024**2);
+  const chunks=[];
   for(const p of item.parts){
    const ref=m.refs[p];ok(hex.test(p)&&validId(ref.id));
    let raw;
@@ -322,7 +327,15 @@ export function cloudAPI(deps){
    ok(digest(raw)===ref.sha,'云端数据校验失败');
    chunks.push(await ctx.unpack(p,raw));
   }
-  return ctx.recover(item,Buffer.concat(chunks));
+  return Buffer.concat(chunks);
+  }
+  if(['cloudBeacons','cloudPlan','cloudApply'].includes(b.op)){
+   ok(loc.device.id!==m.device.id,'请选择另一台设备的航标');
+   return ctx.travel.remote(b,m,download);
+  }
+  ok(b.op==='cloudRecover');
+  const item=m.items.find(i=>i.id===b.entry);
+  return ctx.recover(item,await download(item));
  }
  return {pre,action,arm};
 }
