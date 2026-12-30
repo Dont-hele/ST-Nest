@@ -102,6 +102,10 @@ try{
    if(await ask('导出 '+label+' 的代码？请检查私密内容，仅通过可信渠道传送'))copy(dest,path.join(safe(box,[scope],true),id));
    continue;
   }
+  if(r&&scope!=='后端'){
+   const other=safe(main,paths[scope==='用户'?'全局':'用户']);
+   assert(!fs.existsSync(other)||!fs.readdirSync(other).some(n=>n.normalize('NFC').toLowerCase()===id.normalize('NFC').toLowerCase()),'另一安装范围已存在同名扩展，已停止 '+label);
+  }
   assert(Boolean(d.local)===fs.existsSync(dest),'扩展目录已变化，请重新比较');
   if(d.local){
    const now=await inspectGit(dest);

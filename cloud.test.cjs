@@ -10,7 +10,7 @@ const write=(rel,v)=>{fs.mkdirSync(path.dirname(root+'/'+rel),{recursive:true});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  fs.mkdirSync(plugin,{recursive:true});
- for(const file of ['guardian.mjs','relay.mjs','fingerprint.mjs','feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
+ for(const file of ['qiyu.mjs','guardian.mjs','relay.mjs','fingerprint.mjs','feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
  fs.writeFileSync(app+'/package.json',JSON.stringify({version:process.env.ST_TEST_VERSION||'1.19.0'}));
  const routes={};const nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
  await nest.init({post:(route,fn)=>routes[route]=fn});
@@ -185,13 +185,52 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    fs.writeFileSync(dir+'/settings.json',JSON.stringify({private:which,extension_settings:{disabledExtensions:which==='phone'?['third-party/sample']:['third-party/other'],tavern_helper:{script:{scripts:[{type:'script',id:which,content:which},...(which==='phone'?[{type:'script',id:'shared',content:'shared-content'}]:[])]}}}}));
   };
   setup(root,'phone');setup(pc,'pc');
+  const extra=process.env.NEST_QIYU;
+  if(extra){
+   fs.rmSync(pc+'/extensions/sample',{recursive:true});
+   write('extensions/sample/index.js','// only-in-encrypted-bundle-789');
+   write('extensions/two/manifest.json','{"version":"2"}');
+   fs.mkdirSync(pc+'/extensions/other',{recursive:true});
+   fs.writeFileSync(pc+'/extensions/other/manifest.json','{}');
+  }
   await use(root,phone);
-  assert((await relay('create',{settings:{members:[phone,pcId],preset:{name:'test',keys:['chats']},addons:['用户/sample'],scripts:['shared']}})).joined);
+  const share=extra?(await (async()=>{
+   const scanned=(await request('scan')).data;auth.token=scanned.token;
+   return scanned.addons.filter(x=>x.scope==='用户'&&['sample','two'].includes(x.id)).map(x=>({key:'前端/'+x.id,code:x.code}));
+  })()):[];
+  assert((await relay('create',{settings:{members:[phone,pcId],preset:{name:'test',keys:['chats']},addons:extra?['用户/sample','用户/two']:['用户/sample'],scripts:['shared']}})).joined);
   assert((await relay('enter')).ready);
-  const released=await relay('release');assert(!released.owner&&released.ref.point);
+  if(extra){
+   await call('cloudRelay',{head,cmd:'publish',share:[{key:'前端/sample',code:'stale'}],confirmCode:true},true);
+   await call('cloudRelay',{head,cmd:'publish',share},true);
+   const publication=await relay('publish',{share,confirmCode:true});
+   assert.equal(publication.ref.bundles.length,2);
+  }
+  const released=await relay('release');
+  if(extra)assert.equal(released.ref.bundles.length,2);assert(!released.owner&&released.ref.point);
   await call('lock');await use(pc,pcId);
   await relay('status');await relay('join',{confirm:true});await relay('enter');
-  const {plan}=await relay('pull');assert(!plan.baseline);
+  let {plan}=await relay('pull');assert(!plan.baseline);
+  if(extra){
+   assert(plan.alignment.blocked);
+   const rows=plan.alignment.diff.map(x=>({id:x.id,method:'direct'}));
+   assert.equal(rows.length,2);
+   assert(![...files.values()].some(f=>f.raw?.includes('only-in-encrypted-bundle-789')));
+   const args={cmd:'align',head,confirm:true,planToken:plan.token,rows};
+   await call('cloudRelay',{...args,planToken:'expired'},true);
+   await call('cloudRelay',{...args,confirm:false},true);
+   const aligned=await relay('align',args);
+   assert.equal(aligned.aligned.count,2);
+   assert.equal(fs.readFileSync(pc+'/extensions/sample/index.js','utf8'),'// only-in-encrypted-bundle-789');
+   assert(fs.existsSync(pc+'/extensions/other/manifest.json'));
+   const glob=app+'/public/scripts/extensions/third-party';
+   fs.mkdirSync(glob,{recursive:true});
+   fs.renameSync(pc+'/extensions/two',glob+'/two');
+   ({plan}=await relay('pull'));
+   assert(!plan.alignment.blocked);
+   fs.renameSync(glob+'/two',pc+'/extensions/two');
+   ({plan}=await relay('pull'));
+  }
   await relay('resolve',{confirm:true,planToken:plan.token,resolve:'source'});
   assert.equal(fs.readFileSync(pc+'/'+chat,'utf8'),log('original-secret'));
   const local=JSON.parse(fs.readFileSync(pc+'/settings.json'));

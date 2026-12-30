@@ -151,7 +151,7 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
   }
  }
  let result={};
- if(cmd==='pull'||cmd==='preview'||cmd==='resolve'){
+ if(cmd==='align'||cmd==='pull'||cmd==='preview'||cmd==='resolve'){
   await fence();check(row.ref,'还没有交接数据');
   result=await transfer(row,cmd,fence);
  }else if(!['status','create','join'].includes(cmd)){

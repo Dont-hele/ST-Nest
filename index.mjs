@@ -11,7 +11,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.7';
+const version='0.1.0-alpha.7.2';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -378,7 +378,7 @@ export async function init(router){
      const data=await scan(root);envs.set(root,{host:data.host,addons:data.addons});
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha72:true,alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));
@@ -399,7 +399,7 @@ export async function init(router){
       requireThat(['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress),'请在本机迁移');
       const result=await relocate(root,loc,b);tickets.delete(root);return res.json(result);
      }
-     if(['cloudApply','cloudPlan','timeBeaconCreate'].includes(b.op)||b.op==='cloudRelay'&&['release','publish','pull','preview','resolve'].includes(b.cmd)){
+     if(['cloudApply','cloudPlan','timeBeaconCreate'].includes(b.op)||b.op==='cloudRelay'&&['release','publish','pull','preview','resolve','align'].includes(b.cmd)){
       const fresh=await scan(root);envs.set(root,{host:fresh.host,addons:fresh.addons});
      }
      const out=await cryptoVault.run(root,loc,b,res);

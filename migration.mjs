@@ -1,3 +1,4 @@
+import {key as identity,selected,uniqueSource} from './qiyu.mjs';
 import {putScript,scriptRows} from './relay.mjs';
 import {details} from './fingerprint.mjs';
 import {canonical} from './feathers.mjs';
@@ -10,7 +11,7 @@ const digest=v=>hash(JSON.stringify(v));
 const fold=s=>s.normalize('NFC').toLowerCase();
 const brief=({files,env,...v})=>({...v,count:files.length,bytes:files.reduce((n,i)=>n+i.size,0)});
 export const reserved=db=>[...(db.beacons||[]).flatMap(x=>x.files),...(db.undo?.rows||[]).flatMap(x=>[x.before,x.after].filter(Boolean))];
-export function compare(local,remote,ignore,policy='keep',choices={}){
+export function compare(local,remote,ignore,policy='keep',choices={},relayMode=false){
  if(!['keep','match','ask'].includes(policy))throw Error('无效的来源策略');
  const sources=[],diagnostics=[];
  const legacy=local.host.fingerprintVersion!==remote.host.fingerprintVersion;
@@ -19,14 +20,18 @@ export function compare(local,remote,ignore,policy='keep',choices={}){
   const {entries,...item}=addon;
   return item;
  };
- const key=i=>i.scope+'/'+i.id;
+ const key=i=>relayMode?identity(i):i.scope+'/'+i.id;
  const map=e=>new Map(e.addons.map(i=>[key(i),i]));
  const l=map(local),r=map(remote),diff=[];
  for(const id of new Set([...l.keys(),...r.keys()])){
   if(ignore.includes(id))continue;
-  const a=l.get(id),b=r.get(id);
+  const b=r.get(id);
+  const copies=relayMode?local.addons.filter(i=>key(i)===id):[];
+  const a=copies.find(i=>i.scope==='全局')||l.get(id);
+  const duplicate=copies.find(i=>i!==a);
+  const label=relayMode&&b?b.scope+'/'+b.id:id;
   const left=canonical(a?.source),right=canonical(b?.source);
-  const different=!!(a&&b&&left!==right);
+  const different=!!(a&&b&&left!==right&&(!relayMode||left&&right));
   const choice=policy==='ask'?choices?.[id]:policy;
   const action=different&&['keep','match'].includes(choice)?choice:different?'ask':'keep';
   if(different)sources.push({id,left,right,action});
@@ -34,9 +39,10 @@ export function compare(local,remote,ignore,policy='keep',choices={}){
   if(info&&(info.partial||info.files.length))diagnostics.push({id,...info});
   const sameBranch=!a||!b||a.branch===undefined||b.branch===undefined||a.branch===b.branch;
   const same=sameBranch&&a&&b&&a.version===b.version&&a.code&&a.code===b.code;
-  if(!same||action!=='keep'){
+  const revisionMismatch=relayMode&&a?.state==='clean'&&b?.state==='clean'&&a.revision!==b.revision;
+  if(!same||action!=='keep'||duplicate||revisionMismatch||relayMode&&a?.id!==b?.id){
    const direct=!!b&&(!right||!b.revision||b.state!=='clean'||!!a&&(a.state!=='clean'||!left));
-   diff.push({id,local:briefAddon(a),remote:briefAddon(b),action,direct});
+   diff.push({id:label,local:briefAddon(a),remote:briefAddon(b),action,direct,...(duplicate?{duplicate:briefAddon(duplicate)}:{})});
   }
  }
  const a=local.host.version,b=remote.host.version;
@@ -218,14 +224,20 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   const keys=keysOf(b.keys);ok(keys.every(k=>p.keys.includes(k)));
   ok(Array.isArray(b.ignore||[])&&(b.ignore||[]).every(i=>typeof i==='string'));
   const here=env();
-  let excluded=b.ignore||[];
+  let excluded=b.ignore||[],left=here,right=p.env;
   if(gate){
    ok(p.signature===gate.signature&&p.relay,'接力快照校验失败');
-   const ids=gate.cfg.addons,all=[...here.addons,...p.env.addons].map(a=>a.scope+'/'+a.id);
-   excluded=all.filter(id=>!ids.includes(id));
-   ok(ids.every(id=>all.includes(id)),'选中的扩展已缺失');
+   const ids=gate.cfg.addons;
+   left={...here,addons:selected(here,ids)};
+   right={...p.env,addons:uniqueSource(p.env,ids)};
+   excluded=[];
   }
-  const alignment=compare(here,p.env,excluded,b.policy,b.automatic?{}:b.choices);
+  const alignment=compare(left,right,excluded,b.policy,b.automatic?{}:b.choices,!!gate);
+  if(gate)for(const x of alignment.diff){
+   const a=x.remote;
+   x.bundle=gate.bundles?.find(f=>f.key===identity(a)&&f.code===a.code);
+   x.git=!!(a.source&&a.state==='clean'&&a.branch&&a.revision);
+  }
   const src=new Map(),names=new Map();
   ok(digest([p.keys,fingerprint(p.files),p.env])===p.signature,'航标清单不完整');
   for(const f of p.files){

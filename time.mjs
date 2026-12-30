@@ -570,7 +570,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    return {cloudConfigured:!!db.cloud,running:job?.id===s.id,opts:db.opts,dir,custom,last:db.last,checked:db.checked,count:db.items.length,added:db.added,skipped:db.skipped,over:db.over,bytes:db.bytes,issue:job?.issue||job?.watchIssue};
   }
-  return {db,dir,unpack,travel,valid,commit:async()=>{await prepare();await save();},
+  return {root,base,db,dir,unpack,travel,valid,commit:async()=>{await prepare();await save();},
    recover:async(i,source)=>{
     await prepare();const v=publish(await ingest(i.rel,'云端找回',source,i,!i.favorite));
     v.pin=true;v.fromDrive=true;v.favorite=!!i.favorite;await save();return {id:v.id};

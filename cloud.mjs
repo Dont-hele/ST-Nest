@@ -1,3 +1,4 @@
+import {alignBatch,pack,uniqueSource,key as identity,logical} from './qiyu.mjs';
 import {relay} from './relay.mjs';
 import {driveAPI,validId,digest,shutdown} from './drive.mjs';
 import fs from 'node:fs/promises';
@@ -277,29 +278,72 @@ export function cloudAPI(deps){
      const p=await ctx.travel.record('接力 · '+cfg.preset.name,'relay',keys);
      const current=db.beacons.find(x=>x.id===p.id);
      ok(current.files.length,'范围为空，已暂停');
-     for(const id of cfg.addons)ok(current.env.addons.some(x=>x.scope+'/'+x.id===id),'请先安装并检查 '+id);
+     const items=uniqueSource(current.env,cfg.addons);
+     if(b.share!==undefined){
+      ok(Array.isArray(b.share)&&b.share.every(t=>items.some(a=>a.scope!=='后端'&&identity(a)===t.key&&a.code===t.code)),'所选扩展已变化，请重新扫描并核对直传范围');
+     }
+     const bundles=[];
+     for(const a of items){
+      if(a.scope==='后端')continue;
+      const key=identity(a),code=a.code;
+      const previous=row.ref?.bundles?.find(t=>t.key===key&&t.code===code);
+      if(previous){bundles.push(previous);continue;}
+      if(!b.share?.some(t=>t.key===key&&t.code===code))continue;
+      ok(b.confirmCode===true,'请确认扩展代码直传');
+      await fence();
+      const raw=encode(j.key,await pack(ctx,a),'qiyu/'+local.folder+'/'+key+'/'+code);
+      const file=await d.put(local.folder,'bundle-'+crypto.randomUUID(),raw);
+      ok(validId(file.id)&&file.sha256Checksum===digest(raw),'代码包上传校验失败');
+      bundles.push({key,code,id:file.id});
+     }
      const before=db.bases?.[basis]||{};
-     if(cmd==='publish'&&proof&&current.signature===row.ref.signature&&!row.review)return {unchanged:true};
+     if(cmd==='publish'&&proof&&current.signature===row.ref.signature&&!row.review&&JSON.stringify(bundles)===JSON.stringify(row.ref.bundles||[]))return {unchanged:true};
      const present=Object.fromEntries(current.files.map(x=>[x.rel,x.hash]));
      const deleted=Object.keys(before).filter(r=>!present[r]);
      if(deleted.length&&b.confirmDelete!==p.signature)return {blocked:true,deleted,signature:p.signature};
      await fence();await run(j);
      ok(!j.error&&j.remote&&j.acks.has('point:'+p.id),'接力快照尚未校验，请稍后重试');
      await fence();await ctx.travel.verify(current);
-     return {device:me,remote:j.remote,point:p.id,revision:row.revision,signature:p.signature,basisId:basis,basis,present};
+     return {bundles,device:me,remote:j.remote,point:p.id,revision:row.revision,signature:p.signature,basisId:basis,basis,present};
     }
     const ref=row.ref;
     ok(ref.basisId===basis,'同步范围已变化，请先由上次来源设备重新发布');
     ok(ref.revision===row.revision,'预设已修改，请由来源设备重新发布');
     const options={remote:ref.remote,point:proof,keys,mode:'increment',policy:'ask'};
-    const gate={basis,cfg,fence,signature:ref.signature,head:row.id};
+    const gate={basis,cfg,fence,bundles:ref.bundles,signature:ref.signature,head:row.id};
     const plan=await action(loc,folder,s,ctx,{...options,op:'cloudPlan'},env,gate);
+    if(cmd==='align'){
+     ok(b.confirm===true&&b.planToken===plan.token&&Array.isArray(b.rows)&&b.rows.length>0,'齐羽预览已变，请重新核对');
+     const rows=b.rows.map(({id,method,changeBranch,changeSource})=>{
+      const x=plan.alignment.diff.find(i=>i.id===id);
+      ok(x?.remote&&['direct','git','dedupe'].includes(method),'扩展不在本次计划');
+      ok(x.duplicate?method==='dedupe':method==='direct'?x.bundle:method==='git'&&x.git,'请重新核对传输方式');
+      if(!x.local&&x.remote.source){
+       ok(!env.addons.some(a=>a.scope!=='后端'&&x.remote.scope!=='后端'&&a.source===x.remote.source&&identity(a)!==identity(x.remote)),'同一来源已有不同目录名的扩展，请先核对 '+id);
+      }
+      if(!x.duplicate&&x.local){
+       ok(!x.local.branch||x.local.branch===x.remote.branch||changeBranch===true,'切换分支需要逐项确认');
+       ok(x.local.source===x.remote.source||changeSource===true,'切换来源需要逐项确认');
+      }
+      return {...x,method};
+     });
+     const aligned=await alignBatch(ctx,rows,async x=>{
+      const t=x.bundle;
+      ok(validId(t.id));
+      return decode(j.key,await d.get(t.id),'qiyu/'+local.folder+'/'+t.key+'/'+t.code);
+     },fence);
+     return {aligned};
+    }
     if(cmd==='preview'||plan.alignment.blocked||cmd==='pull'&&(plan.manualOnly||!plan.baseline||row.review||cfg.scripts.length&&plan.changes.some(c=>c.rel.startsWith('@script:'))))return {plan};
     if(cmd==='resolve')ok(b.planToken===plan.token&&b.confirm===true,'预览已变，请重新核对');
     const out=await action(loc,folder,s,ctx,{...options,op:'cloudApply',token6:plan.token,resolve:b.resolve,automatic:cmd==='pull'},env,gate);
     await fence();local.applied=proof;await commit();return {received:proof,changed:out.changed};
    };
    try{
+    if(['create','configure'].includes(b.cmd)&&Array.isArray(b.settings?.addons)){
+     const ids=b.settings.addons;
+     ok(ids.every(id=>typeof id==='string')&&new Set(ids.map(logical)).size===ids.length,'请勿同时选择两个目录的同名扩展');
+    }
     const result=await relay({d,me,db,commit,vault:s.id,valid:ctx.valid,request:b,transfer,
      seal:(obj,id)=>encode(j.key,json(obj),'relay7/'+id),
      open:(buf,id)=>JSON.parse(decode(j.key,buf,'relay7/'+id))});
