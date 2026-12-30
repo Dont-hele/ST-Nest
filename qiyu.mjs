@@ -132,7 +132,9 @@ export async function alignBatch(ctx,rows,read,fence,clone=cloneExact){
    await fs.mkdir(temp);
    const item={x,dest,temp,old,moves:[]};staged.push(item);
   }
+  const task=ctx.task;
   await transferMap(staged.filter(it=>!it.x.duplicate),async({x,temp})=>{
+   await task?.checkpoint?.();
    const a=x.remote;
    if(x.method==='direct'){
     ensure(front(a.scope)&&x.bundle,'没有可校验的加密代码包 '+a.id);
@@ -140,12 +142,18 @@ export async function alignBatch(ctx,rows,read,fence,clone=cloneExact){
    }else{
     try{await clone(temp,a);}catch{throw Error('无法获取指定分支和提交，请核对网络和仓库 '+a.id);}
    }
+   await task?.checkpoint?.();
    const manifest=front(a.scope)?'manifest.json':'package.json';
    ensure((await addonHash(temp)).code===a.code,'代码指纹不匹配，停止安装 '+a.id);
    const meta=JSON.parse((await fs.readFile(path.join(temp,manifest),'utf8')).replace(/^\uFEFF/,''));
    ensure(meta&&typeof meta==='object'&&!Array.isArray(meta));
-
+   if(task)task.done++;
   });
+  if(task){
+   do{await task.checkpoint?.();}while(task.pausedAt&&!task.cancelled);
+   if(task.cancelled)throw Error('已取消传输');
+   task.transfer=false;task.stage=4;
+  }
   await fence();
   for(const it of staged){
    const {x,dest,old,temp}=it;

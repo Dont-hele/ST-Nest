@@ -12,7 +12,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.7.6';
+const version='0.1.0-alpha.7.7';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -361,11 +361,14 @@ export async function init(router){
     const {shelfControl,taskId}=req.body;
     if(shelfControl){
      const t=signal(loc.scope).active;
-     requireThat(cryptoVault.valid(loc.scope,req.body)&&t?.id===taskId&&t?.source==='发布资料库'&&t.stage===2);
-     requireThat(shelfControl==='pause'||shelfControl==='resume');
-     if(shelfControl==='pause')t.pausedAt||=Date.now();
+     requireThat(cryptoVault.valid(loc.scope,req.body)&&t?.id===taskId&&t?.transfer===true&&t.stage===2&&!t.cancelled);
+     requireThat(['pause','resume','cancel'].includes(shelfControl));
+     if(shelfControl==='cancel')t.cancelled=true;
+     else if(shelfControl==='pause')t.pausedAt||=Date.now();
      else if(t.pausedAt){t.pausedMs+=Date.now()-t.pausedAt;t.pausedAt=0;}
     }
+    const active=signal(loc.scope).active;
+    if(active?.pausedAt&&req.body.keepPause===active.id&&cryptoVault.valid(loc.scope,req.body))active.keepAlive();
     if(req.body.hint===true)hint(loc.scope);
     return res.json({...out,time:signal(loc.scope),cloud:driveState(loc.scope)});
    }
@@ -376,7 +379,7 @@ export async function init(router){
   router.post('/'+op,async(req,res)=>{
    res.set('Cache-Control','no-store');
    if(req.user?.profile?.admin!==true)return res.status(403).json({error:'仅限酒馆管理员使用'});
-   const chunk=op==='vault'&&req.body?.op==='upload'&&req.body.parallel===true;
+   const chunk=op==='vault'&&(req.body?.op==='upload'&&req.body.parallel===true||req.body?.op==='exportPiece');
    if(busy||chunkWorkers>=(chunk?parallelism:1))return res.status(409).json({error:'已有任务进行中，请稍后再试'});
    if(chunk)chunkWorkers++;else busy=true;
    try{
@@ -388,7 +391,7 @@ export async function init(router){
      const data=await scan(root);envs.set(root,{host:data.host,addons:data.addons});
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha76:true,alpha75:true,alpha74:true,alpha73:true,alpha72:true,alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha77:true,alpha76:true,alpha75:true,alpha74:true,alpha73:true,alpha72:true,alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));

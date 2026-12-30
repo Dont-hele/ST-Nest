@@ -151,18 +151,110 @@ export async function transferMap(items,fn){
  return out;
 }
 
+// Retry network failures, never authentication, validation or user cancellation.
+export async function retryTransfer(task,fn){
+ for(let attempt=0;;attempt++){
+  await task?.checkpoint?.();
+  try{return await fn(attempt);}
+  catch(e){
+   const retry=/^drive(408|429|5\d\d)$|^fetch failed$/i.test(e.message)||
+    /^(AbortError|TimeoutError)$/.test(e.name)||
+    /^(EAI_AGAIN|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)$/.test(e.cause?.code||e.code);
+   if(!retry||attempt>=2)throw e;
+   if(task)task.retries=(task.retries||0)+1;
+   await new Promise(resolve=>setTimeout(resolve,400*2**attempt));
+  }
+ }
+}
+
+// Persist only immutable ciphertext, never its plaintext, keys or source path.
+// The cache belongs to this vault. A later task trusts an object only after
+// validating it against its own authenticated manifest or AEAD context.
+const downloads=new WeakMap();
+async function cacheFor(task){
+ if(!task?.cacheDir)return;
+ if(downloads.has(task))return downloads.get(task);
+ const ready=(async()=>{
+  const dir=path.join(task.cacheDir,'.receive-v77'),used=new Set();
+  await fs.mkdir(dir,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e;});
+  if(!(await fs.lstat(dir)).isDirectory()||path.relative(dir,await fs.realpath(dir)))
+   throw Error('接收缓存目录异常');
+  const now=Date.now();let scanned=0;
+  for(const file of await fs.readdir(dir)){
+   if(++scanned%128===0)await task.checkpoint?.();
+   if(!/^[a-f0-9]{64}\.(part|tmp)$/.test(file))continue;
+   const p=path.join(dir,file);
+   const st=await fs.lstat(p).catch(()=>null);
+   if(st?.isFile()&&now-st.mtimeMs>(file.endsWith('.tmp')?3600000:7*86400000))
+    await fs.unlink(p).catch(()=>{});
+  }
+  Object.defineProperty(task,'clearDownloads',{value:async()=>{
+   await transferMap([...used],p=>fs.unlink(p).catch(()=>{}));
+   await fs.rmdir(dir).catch(()=>{});
+  }});
+  return {dir,used};
+ })();
+ downloads.set(task,ready);
+ return ready;
+}
+
+export async function receiveObject(d,ref,task,max,validate){
+ const checksum=ref.pack||ref.sha;
+ const cache=checksum||validate?await cacheFor(task):null;
+ // A successful preview must not remove a suspended migration's checkpoints.
+ const key=digest(JSON.stringify([d.account,task?.source,ref.id,checksum||ref.tag]));
+ const file=cache&&path.join(cache.dir,key+'.part');
+ async function verify(raw){
+  if(!Buffer.isBuffer(raw)||!raw.length||raw.length>max)throw Error('云端对象长度异常');
+  if(checksum&&digest(raw)!==checksum)throw Error('云端数据校验失败');
+  if(validate)await validate(raw);
+ }
+ await task?.checkpoint?.();
+ if(file){
+  const st=await fs.lstat(file).catch(e=>{if(e.code!=='ENOENT')throw e;});
+  if(st){
+   if(!st.isFile()||st.nlink!==1)throw Error('接收缓存文件异常');
+   if(st.size>0&&st.size<=max){
+    const raw=await fs.readFile(file);
+    let valid=false;
+    try{await verify(raw);valid=true;}catch{}
+    if(valid){
+     cache.used.add(file);
+     if(task.direction==='send')task.downloadReused=(task.downloadReused||0)+raw.length;
+     else task.reused=(task.reused||0)+raw.length;
+     return raw;
+    }
+   }
+   await fs.unlink(file).catch(()=>{});
+  }
+ }
+ const raw=await retryTransfer(task,()=>d.get(ref.id,max));
+ await verify(raw);
+ if(task)task.received=(task.received||0)+raw.length;
+ // A pause/cancel may arrive during GET. Keep the completed, verified object
+ // before the next checkpoint so it survives even if no consumer has run.
+ if(file){
+  const temp=path.join(cache.dir,crypto.randomBytes(32).toString('hex')+'.tmp');
+  const h=await fs.open(temp,'wx',0o600);
+  try{
+   try{await h.writeFile(raw);await h.sync();}finally{await h.close();}
+   await fs.rename(temp,file);cache.used.add(file);
+  }finally{await fs.unlink(temp).catch(()=>{});}
+ }
+ return raw;
+}
+
 // Only the already approved files enter this window. Keep up to eight
 // distinct ciphertext objects pending. Consumers still verify in file order.
-export function readWindow(d,refs,task){
+export function readWindow(d,refs,task,legacyCheck){
  const pending=new Map(),recent=new Map(),iter=refs[Symbol.iterator]();
  let ended=false,failed;
  function start(ref){
   const key=ref.id;
   const job=(async()=>{
    try{
-    const raw=await d.get(key,ref.pack?1048576:270336);
-    if(ref.pack&&digest(raw)!==ref.pack)throw Error('云端合包校验失败');
-    if(task)task.received=(task.received||0)+raw.length;
+    const check=legacyCheck&&!ref.pack&&!ref.sha?raw=>legacyCheck(ref,raw):null;
+    const raw=await receiveObject(d,ref,task,ref.pack?1048576:270336,check);
     return {raw,pack:ref.pack};
    }catch(e){failed??={error:e};}
   })();
@@ -177,15 +269,17 @@ export function readWindow(d,refs,task){
  }
  return {
   async get(ref){
+   await task?.checkpoint?.();
    if(failed)throw failed.error;
    if(!recent.has(ref.id)&&!pending.has(ref.id)){
     // A non-adjacent duplicate may already have left the cache.
-    if(pending.size===parallelism)await Promise.race(pending.values());
+    if(pending.size===parallelism){await Promise.race(pending.values());await task?.checkpoint?.();}
     if(failed)throw failed.error;
     start(ref);
    }
    fill();
    const data=recent.get(ref.id)||await pending.get(ref.id);
+   await task?.checkpoint?.();
    if(failed)throw failed.error;
    pending.delete(ref.id);
    if(!data||data.pack!==ref.pack||data.raw.length>(ref.pack?1048576:270336))throw Error('云端对象长度异常');

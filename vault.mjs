@@ -178,6 +178,26 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
  async function space(dir,needed){
   const st=await fs.statfs(dir);requireThat(st.bavail*st.bsize>needed+64*1024*1024,'空间不足，需额外预留 64 MiB');
  }
+ const step=524288;
+ function armUpload(scope,u){
+  clearTimeout(u.timer);
+  u.timer=setTimeout(()=>{
+   if(uploads.get(scope)!==u)return;
+   uploads.delete(scope);
+   if(!u.map)fs.rm(u.file,{force:true}).catch(()=>{});
+  },3600000);u.timer.unref();
+ }
+ async function writeAt(file,buf,offset,durable){
+  const st=await fs.lstat(file);check(st.isFile()&&st.nlink===1);
+  const fd=await fs.open(file,'r+');
+  try{
+   const current=await fd.stat();check(current.dev===st.dev&&current.ino===st.ino&&current.nlink===1);
+   for(let n=0;n<buf.length;){
+    const {bytesWritten}=await fd.write(buf,n,buf.length-n,offset+n);check(bytesWritten>0);n+=bytesWritten;
+   }
+   if(durable)await fd.sync();
+  }finally{await fd.close();}
+ }
  async function route(root,loc,b,res){
   const {scope,vault}=loc;
   const op=b.op;
@@ -237,36 +257,84 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
     await fs.rename(temp,path.join(vault,id));return ok;
    }catch(e){await fs.rm(temp,{recursive:true,force:true});throw e;}
   }
-  // Only a server-generated scratch file can be imported. Never accept client paths.
+  // The client fingerprint only selects candidate data. Recheck each saved
+  // ciphertext slice, report its SHA to the browser, and authenticate the
+  // entire archive as usual before extraction. Never accept a client path.
   if(op==='startUpload'){
    requireThat(Number.isSafeInteger(b.size)&&b.size>64&&b.size<=8*1024**3,'导入文件上限为 8 GiB');
-   await space(top,b.size);
+   const resume=b.fileKey!==undefined;
+   if(resume)check(b.parallel===true&&typeof b.fileKey==='string'&&/^[a-f0-9]{64}$/.test(b.fileKey));
    const prev=uploads.get(scope);
-   if(prev){clearTimeout(prev.timer);await fs.rm(prev.file,{force:true});}
-   const id=crypto.randomUUID(),file=path.join(top,'.upload-'+id);
-   await fs.writeFile(file,'',{flag:'wx',mode:0o600});
-   const u={id,file,offset:0,size:b.size,chunks:b.parallel===true?new Set():null};
-   u.timer=setTimeout(()=>{uploads.delete(scope);fs.rm(file,{force:true}).catch(()=>{});},3600000);u.timer.unref();
-   uploads.set(scope,u);return {id};
+   if(prev){clearTimeout(prev.timer);uploads.delete(scope);if(!prev.map)await fs.rm(prev.file,{force:true});}
+   const id=crypto.randomUUID();
+   const u={id,offset:0,size:b.size,chunks:b.parallel===true?new Set():null,file:path.join(top,'.upload-'+id)};
+   const chunks=[];
+   if(resume){
+    const prefix='.incoming77-'+hash().update(text([scope,b.size,b.fileKey])).digest('hex')+'-';
+    let match;
+    for(const ent of await fs.readdir(top,{withFileTypes:true})){
+     if(!ent.isFile()||!/^\.incoming77-[a-f0-9]{64}-[a-f0-9-]{36}(\.parts)?$/.test(ent.name))continue;
+     const file=path.join(top,ent.name),st=await fs.lstat(file);
+     if(st.isFile()&&Date.now()-st.mtimeMs>86400000){await fs.unlink(file).catch(()=>{});continue;}
+     if(ent.name.startsWith(prefix)&&idOK(ent.name.slice(prefix.length)))match=file;
+    }
+    u.file=match||path.join(top,prefix+crypto.randomUUID());
+    u.map=u.file+'.parts';
+    if(match){
+     const st=await fs.lstat(match);
+     check(st.isFile()&&st.nlink===1&&st.size<=u.size);
+     const meta=await fs.lstat(u.map).catch(e=>{if(e.code!=='ENOENT')throw e;});
+     if(meta){
+      check(meta.isFile()&&meta.nlink===1&&meta.size<=32*Math.ceil(u.size/step));
+      const sums=await fs.readFile(u.map),part=Buffer.alloc(step),fd=await fs.open(match,'r');
+      try{
+       for(let p=0;p+32<=sums.length;p+=32){
+        const offset=p/32*step,len=Math.min(step,u.size-offset);
+        const sha=sums.toString('hex',p,p+32);
+        if(/^0+$/.test(sha)||offset+len>st.size)continue;
+        const r=await fd.read(part,0,len,offset);
+        if(r.bytesRead===len&&hash().update(part.subarray(0,len)).digest('hex')===sha){
+         chunks.push({offset,sha});u.chunks.add(offset);u.offset+=len;
+        }
+       }
+      }finally{await fd.close();}
+     }
+    }
+    u.restored=new Set(u.chunks);
+    await space(top,u.size-u.offset);
+    if(!match)await fs.writeFile(u.file,'',{flag:'wx',mode:0o600});
+    if(!await stat(u.map))await fs.writeFile(u.map,'',{flag:'wx',mode:0o600});
+   }else{
+    await space(top,b.size);
+    await fs.writeFile(u.file,'',{flag:'wx',mode:0o600});
+   }
+   armUpload(scope,u);uploads.set(scope,u);return resume?{id,chunks}:{id};
   }
-  if(op==='upload'||op==='import'){
+  if(op==='upload'||op==='import'||op==='cancelUpload'){
    const u=uploads.get(scope);requireThat(u&&b.upload===u.id,'请重新选择加密包');
+   if(op==='cancelUpload'){
+    clearTimeout(u.timer);uploads.delete(scope);
+    if(!u.map)await fs.rm(u.file,{force:true});
+    return {cancelled:true, resumable:!!u.map};
+   }
    if(op==='upload'){
     requireThat(typeof b.data==='string'&&b.data.length<=4*1024*1024);
     const buf=Buffer.from(b.data,'base64');
     if(u.chunks){
-     const at=b.offset,step=524288;
+     const at=b.offset;
      check(b.parallel===true&&Number.isSafeInteger(at)&&at>=0&&at<u.size&&at%step===0&&
-      buf.length===Math.min(step,u.size-at)&&!u.chunks.has(at));
+      buf.length===Math.min(step,u.size-at));
+     const sha=u.map&&hash().update(buf).digest();
+     if(u.map)check(b.sha===sha.toString('hex'));
+     const replacing=u.restored?.delete(at);
+     check(replacing||!u.chunks.has(at));
+     if(replacing)u.offset-=buf.length;
      u.chunks.add(at);
      try{
-      const fd=await fs.open(u.file,'r+');
-      try{
-       for(let n=0;n<buf.length;){
-        const {bytesWritten}=await fd.write(buf,n,buf.length-n,at+n);check(bytesWritten>0);n+=bytesWritten;
-       }
-      }finally{await fd.close();}
+      await writeAt(u.file,buf,at,!!u.map);
+      if(u.map)await writeAt(u.map,sha,at/step*32,true);
       check(uploads.get(scope)===u);
+      armUpload(scope,u);
       u.offset+=buf.length;return {offset:u.offset};
      }catch(e){u.chunks.delete(at);throw e;}
     }
@@ -277,18 +345,18 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    let key;
    try{
     check(u.offset===u.size);
+    const st=await fs.lstat(u.file);check(st.isFile()&&st.size===u.size&&st.nlink===1);
     const h=await fs.open(u.file,'r');let conf;
     try{conf=await readHeader(h);}finally{await h.close();}
     ({key}=await open(conf,{password:b.password,recovery:b.recovery}));
     check(conf.signature===signature(conf,key));
     return await extract(u.file,conf,key,true);
-   }finally{key?.fill(0);await fs.rm(u.file,{force:true});}
+   }finally{key?.fill(0);await fs.rm(u.file,{force:true});if(u.map)await fs.rm(u.map,{force:true});}
   }
   const s=sessions.get(scope);
   requireThat(s&&s.id===b.box&&s.handle===b.handle,'仓库已锁定，请重新解锁');
   // run() suspends the idle timer for authenticated work and rearms it on exit.
-  // Do not expire and zero the session key during a long shelf upload.
-  if(op!=='cloudShelf'&&(op!=='cloudRelay'||b.cmd!=='status'))touch(scope,s);
+  // Never rearm it mid-transfer. A paused receiver may outlive the idle period.
   const folder=await directory(top,s.id),config=path.join(folder,'key.json'),conf=await readJson(config);
   check(conf?.id===s.id);
   if(op==='preferences5'){
@@ -306,8 +374,11 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
     const timer=setTimeout(async()=>{
      if(exits.get(scope)!==timer||sessions.get(scope)!==s)return;
      try{await exclusive(async()=>{
-      const result=await time.invoke(root,loc,folder,s,{op:'cloudRelay',cmd:'release',head:b.head});
-      if(!result.owner)cancelGuard(scope);
+      clearTimeout(s.timer);
+      try{
+       const result=await time.invoke(root,loc,folder,s,{op:'cloudRelay',cmd:'release',head:b.head});
+       if(!result.owner)cancelGuard(scope);
+      }finally{if(sessions.get(scope)===s)touch(scope,s);}
      });}catch{}finally{if(exits.get(scope)===timer)exits.delete(scope);}
     },12000);timer.unref();exits.set(scope,timer);return {queued:true};
    }
@@ -390,6 +461,33 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   if(op==='decrypt')return extract(file,conf,s.key,false);
   if(op==='check'){
    const r=await work(file,conf,s.key,false,null);return {count:r.files.length,bytes:r.bytes};
+  }
+  // Serve only authenticated .nest ciphertext. Never cache or return the
+  // wrapped header separately. It is included in the first chunk only.
+  if(op==='exportInfo'||op==='exportPiece'){
+   const prefix=packHeader(conf,s.key),step=1048576,count=Math.ceil(st.size/step);
+   requireThat(count>0&&count<=8192,'浏览器导出上限为 8 GiB，请直接导出到磁盘');
+   const version=x=>crypto.createHmac('sha256',s.key).update(text([b.archive,x.size,x.ino,x.mtimeMs,x.ctimeMs])).update(prefix).digest('hex');
+   const tag=version(st);
+   if(op==='exportInfo')await work(file,conf,s.key,false,null);
+   else requireThat(b.tag===tag&&Number.isSafeInteger(b.index)&&b.index>=0&&b.index<count,'备份已变动，请重新下载');
+   const fd=await fs.open(file,'r');
+   async function piece(index){
+    const start=index*step,buf=Buffer.alloc(Math.min(step,st.size-start));
+    for(let n=0;n<buf.length;){
+     const {bytesRead}=await fd.read(buf,n,buf.length-n,start+n);
+     check(bytesRead>0);n+=bytesRead;
+    }
+    return index?buf:join([prefix,buf]);
+   }
+   try{
+    check(version(await fd.stat())===tag);
+    if(op==='exportPiece')return {data:(await piece(b.index)).toString('base64')};
+    const sums=[];
+    for(let i=0;i<count;i++)sums.push(hash().update(await piece(i)).digest('hex'));
+    check(version(await fd.stat())===tag);
+    return {tag,sums,total:st.size+prefix.length};
+   }finally{await fd.close();}
   }
   if(op==='disk'||op==='export'){
    await work(file,conf,s.key,false,null);

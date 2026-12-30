@@ -313,10 +313,11 @@ export function migration({root,base:app,db,ok,valid,kind,permit,fields,current,
   ok(changes.every(c=>c.type!=='冲突'||['source','local'].includes(b.resolutions?.[c.rel]||b.resolve)),'请选择冲突处理方式');
   await prepare();
   const rows=[];
-  if(task)Object.assign(task,{stage:2,done:0,received:0,downloadAt:Date.now(),total:work.reduce((n,c)=>n+(src.get(c.rel)?.size||0),0)});
+  if(task)Object.assign(task,{transfer:true,direction:'receive',stage:2,done:0,received:0,reused:0,pausedMs:0,downloadAt:Date.now(),total:work.reduce((n,c)=>n+(src.get(c.rel)?.size||0),0)});
   try{
-  download.prepare?.(work.map(c=>src.get(c.rel)).filter(Boolean),dst);
+  await download.prepare?.(work.map(c=>src.get(c.rel)).filter(Boolean),dst);
   for(const {rel} of work){
+   await task?.checkpoint?.();
    const i=src.get(rel);
    let after=i?await ingest(rel,'暂存',download(i),i,true,n=>{if(task)task.done+=n;}):null;
    if(after&&(virtual(rel)||rel.endsWith('.json')))validate(rel,await material(after));
@@ -335,7 +336,10 @@ export function migration({root,base:app,db,ok,valid,kind,permit,fields,current,
    rows.push({rel,before,after});
   }
   }finally{await download.close?.();}
-  if(task)task.stage=4;
+  // All fetched objects must be durable before exiting the pausable phase.
+  // From here on the fence, rollback record and writes proceed as one unit.
+  await task?.checkpoint?.();
+  if(task){task.transfer=false;task.stage=4;}
   await space(root,rows.reduce((n,r)=>n+(r.after?.size||0),0));
   if(library)await library.fence();
   ok(fingerprint(live)===fingerprint(await inventory(keys,false,library?.include)),'下载期间目标发生变化');

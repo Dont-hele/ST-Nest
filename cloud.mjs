@@ -1,7 +1,7 @@
 import {shelf} from './library.mjs';
 import {alignBatch,pack,uniqueSource,key as identity,logical} from './qiyu.mjs';
 import {relay} from './relay.mjs';
-import {readWindow,transferMap,parallelism,driveAPI,validId,digest,shutdown} from './drive.mjs';
+import {readWindow,receiveObject,retryTransfer,transferMap,parallelism,driveAPI,validId,digest,shutdown} from './drive.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -15,9 +15,17 @@ const speedOf=cfg=>cfg.lanes76&&Object.hasOwn(lanes,cfg.speed)?cfg.speed:'fast';
 function metrics(j){
  const rate=j.started&&j.sent?Math.round(j.sent*1000/Math.max(1,now()-j.started)):0;
  const left=Math.max(0,j.planned-j.sent-j.reusedBytes);
- return {speed:speedOf(j.cfg),paused:!!j.cfg.hold,phase:j.phase,rate:j.active?rate:0,
+ return {speed:speedOf(j.cfg),paused:!!j.cfg.hold,cancelled:!!j.cfg.cancelled,phase:j.phase,rate:j.active?rate:0,
   eta:j.active&&rate&&left?Math.ceil(left/rate):null,reused:j.reused||0,sent:j.sent||0,
   retryIn:j.error&&j.cfg.mode!=='manual'?Math.max(0,Math.ceil((j.retry-now())/1000)):0};
+}
+// Check once more after each await. Never acknowledge a new pause after
+// control passes to an atomic index commit, directory swap or ledger write.
+async function beforeCommit(task){
+ if(!task)return;
+ do{await task.checkpoint?.();}while(task.pausedAt&&!task.cancelled);
+ if(task.cancelled)throw Error('已取消传输');
+ task.transfer=false;task.stage=3;
 }
 const title='index.nest5';
 const err=e=>e.message==='auth'?'请检查账号或重新授权':e.message==='integrity'?'云端校验失败':e.message==='drive403'?'请检查 Drive 空间和授权范围':'连接中断或数据异常，待重试';
@@ -49,7 +57,7 @@ export function update(scope,db,dir){
  if(j.mark!==mark){j.mark=mark;j.changed=now();j.first||=j.changed;}
 }
 export function due(j,t){
- if(j.cfg.hold||j.retry>t||j.active||j.closed||j.pause>t)return false;
+ if(j.relayBusy||j.cfg.hold||j.retry>t||j.active||j.closed||j.pause>t)return false;
  if(j.cfg.mode==='manual'&&!j.force)return false;
  if(!j.first)return !!j.maintenance&&t>=j.maintenance;
  return j.force||j.cfg.mode==='instant'||j.cfg.mode==='interval'&&t-j.first>=j.cfg.minutes*60000||
@@ -126,7 +134,7 @@ export function cloudAPI(deps){
   if(!pending(j).length&&state.at&&state.mark===j.mark&&state.header===digest(json(header(await readJson(path.join(folder,'key.json')))))){j.first=0;j.maintenance=now()+3600000;}
   j.timer=setInterval(()=>{if(due(j,now()))void run(j);},2000);j.timer.unref();
  }
- async function run(j,confirm=false){
+ async function run(j,confirm=false,task){
   if(j.active||j.closed||j.cfg.hold)return;
   j.retry=0;
   Object.assign(j,{started:0,sent:0,reused:0,reusedBytes:0,planned:0,phase:'scan'});
@@ -192,6 +200,7 @@ export function cloudAPI(deps){
    };
    const checkpoint=()=>{alive(j);if(j.cfg.hold)throw Error('paused');};
    for(const part of wanted){
+    if(task)await task.checkpoint();
     checkpoint();ok(hex.test(part));
     const ref=refs[part],found=byName.get(ref?.pack?ref.pack+'.pack':part+'.obj');
     if(ref&&found&&found.id===ref.id&&found.sha256Checksum===(ref.pack||ref.sha)){
@@ -212,11 +221,13 @@ export function cloudAPI(deps){
     batch.parts.push(part);batch.size+=st.size;j.planned+=st.size;
    }
    j.phase='transfer';j.started=now();
+   if(task)Object.assign(task,{done:0,total:j.planned,sent:0,reused:0,unit:'bytes',uploadAt:j.started,pausedMs:0});
    let cursor=0,failure;
    async function worker(lane){
     try{
      while(!failure&&cursor<packs.length){
-      checkpoint();
+      if(task)await task.checkpoint();
+      checkpoint();if(failure||cursor>=packs.length)return;
       if(lane>=lanes[speedOf(cfg)]){
        await new Promise(resolve=>setTimeout(resolve,100));continue;
       }
@@ -232,20 +243,25 @@ export function cloudAPI(deps){
       const bytes=Buffer.concat(buffers),hash=digest(bytes),single=slices.length===1;
       const filename=single?slices[0].part+'.obj':hash+'.pack';
       const found=byName.get(filename),reuse=found?.sha256Checksum===hash;
+      if(task)await task.checkpoint();
       checkpoint();if(failure)return;
-      const meta=reuse?found:await d.put(folder.id,filename,bytes,found?.id);
+      const meta=reuse?found:await retryTransfer(task,async()=>{
+       checkpoint();
+       return d.put(folder.id,filename,bytes,found?.id);
+      });
       if(!validId(meta.id)||meta.sha256Checksum!==hash)throw Error('integrity');
       if(reuse){j.reused+=slices.length;j.reusedBytes+=bytes.length;}else j.sent+=bytes.length;
       for(const {part,sha,offset,length} of slices)
        refs[part]={id:meta.id,sha,...(single?{}:{pack:hash,offset,length})};
       j.done+=slices.length;
+      if(task){task.sent=j.sent;task.reused=j.reusedBytes;task.done=j.sent+j.reusedBytes;}
       if(speedOf(cfg)==='eco'&&cursor<packs.length&&!reuse)await new Promise(resolve=>setTimeout(resolve,400));
      }
     }catch(e){failure||=e;}
    }
    await Promise.all(Array.from({length:Math.min(parallelism,packs.length)},(_,i)=>worker(i)));
    if(failure)throw failure;
-   checkpoint();j.phase='index';
+   await beforeCommit(task);checkpoint();j.phase='index';
    const garbage=new Map();
    for(const [part,ref] of Object.entries(refs))if(!wanted.has(part)){garbage.set(ref.id,{part,...ref});delete refs[part];}
    // A shared pack survives until its last referenced block expires.
@@ -266,7 +282,9 @@ export function cloudAPI(deps){
     if(f&&validId(r.id)&&f.id===r.id&&f.sha256Checksum===(r.pack||r.sha))
      await d.request('https://www.googleapis.com/drive/v3/files/'+r.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:'{"trashed":true}'});
    }
-  }catch(e){if(e.message==='paused'||j.closed)return;j.error=err(e);j.first||=now();j.retry=now()+Math.min(600000,15000*2**Math.min(j.attempts++,6));}
+  }catch(e){
+   if(task?.cancelled)throw e;
+   if(e.message==='paused'||j.closed)return;j.error=err(e);j.first||=now();j.retry=now()+Math.min(600000,15000*2**Math.min(j.attempts++,6));}
   finally{j.active=false;j.phase='idle';}
  }
  async function action(loc,folder,s,ctx,b,env,gate){
@@ -284,7 +302,7 @@ export function cloudAPI(deps){
    const db=ctx.db,me=loc.device.id;
    ok(j&&j.id===s.id&&db.cloud,'请先启用本仓库云备份');
    const d=await drive.connect(loc,db.cloud.account);
-   const commit=ctx.commit;
+   const commit=ctx.commit,priorBeacons=db.beacons;
    const transfer=async(row,cmd,fence)=>{
     const cfg=row.settings,local=db.relay7;
     const keys=[...new Set([...cfg.preset.keys,...cfg.scripts.map(id=>'@script:'+id),
@@ -294,6 +312,7 @@ export function cloudAPI(deps){
     const proof=row.ref?.point;
     ok(!db.undo?.pending,'请先回退未完成任务');
     if(cmd==='release'||cmd==='publish'){
+     const task=ctx.task;
      ok(!j.active&&!j.cfg.hold,'请等待上传结束或恢复上传');
      ok(!proof||local.applied===proof,'请先接收并核对上次交接');
      ok(!row.review||b.confirm===true,'人工接管后需要确认方可发布');
@@ -306,26 +325,50 @@ export function cloudAPI(deps){
      if(b.share!==undefined){
       ok(Array.isArray(b.share)&&b.share.every(t=>items.some(a=>a.scope!=='后端'&&identity(a)===t.key&&a.code===t.code)),'所选扩展已变化，请重新扫描并核对直传范围');
      }
-     if(b.share?.length)await fence();
+     const candidates=items.filter(a=>a.scope!=='后端'&&b.share?.some(t=>t.key===identity(a)&&a.code===t.code));
+     const ready=new Map();
+     if(task)Object.assign(task,{stage:2,transfer:true,direction:'send',unit:'items',done:0,total:candidates.length,sent:0,reused:0,uploadAt:now()});
+     if(candidates.length){
+      ok(b.confirmCode===true,'请确认扩展代码直传');
+      await fence();
+      // Bind opaque resumable bundle names to the extension fingerprint,
+      // folder and ciphertext. Reject renamed or substituted Drive objects.
+      for(const f of await d.list(local.folder)){
+       const m=/^bundle77-([a-f0-9]{64})-([a-f0-9]{64})$/.exec(f.name);
+       if(m&&validId(f.id)&&hex.test(f.sha256Checksum)&&proofFor([m[1],f.sha256Checksum])===m[2])ready.set(m[1],f);
+      }
+     }
+     function proofFor(data){return crypto.createHmac('sha256',j.key).update(json(['bundle77',local.folder,...data])).digest('hex');}
      const bundles=(await transferMap(items,async a=>{
       if(a.scope==='后端')return;
       const key=identity(a),code=a.code;
       const previous=row.ref?.bundles?.find(t=>t.key===key&&t.code===code);
-      if(previous)return previous;
+      if(previous){
+       if(task&&b.share?.some(t=>t.key===key&&t.code===code))task.done++;
+       return previous;
+      }
       if(!b.share?.some(t=>t.key===key&&t.code===code))return;
-      ok(b.confirmCode===true,'请确认扩展代码直传');
-
+      await task?.checkpoint();
+      const tag=proofFor([key,code]),reuse=ready.get(tag);
+      if(reuse){
+       if(task){task.done++;task.reused+=Number(reuse.size)||0;}
+       return {key,code,id:reuse.id};
+      }
       const raw=encode(j.key,await pack(ctx,a),'qiyu/'+local.folder+'/'+key+'/'+code);
-      const file=await d.put(local.folder,'bundle-'+crypto.randomUUID(),raw);
-      ok(validId(file.id)&&file.sha256Checksum===digest(raw),'代码包上传校验失败');
+      const sha=digest(raw),name='bundle77-'+tag+'-'+proofFor([tag,sha]);
+      await task?.checkpoint();
+      const file=await retryTransfer(task,()=>d.put(local.folder,name,raw));
+      ok(validId(file.id)&&file.sha256Checksum===sha,'代码包上传校验失败');
+      if(task){task.done++;task.sent+=raw.length;}
       return {key,code,id:file.id};
      })).filter(Boolean);
+     await task?.checkpoint();
      const before=db.bases?.[basis]||{};
-     if(cmd==='publish'&&proof&&current.signature===row.ref.signature&&!row.review&&JSON.stringify(bundles)===JSON.stringify(row.ref.bundles||[]))return {unchanged:true};
+     if(cmd==='publish'&&proof&&current.signature===row.ref.signature&&!row.review&&JSON.stringify(bundles)===JSON.stringify(row.ref.bundles||[])){await beforeCommit(task);return {unchanged:true};}
      const present=Object.fromEntries(current.files.map(x=>[x.rel,x.hash]));
      const deleted=Object.keys(before).filter(r=>!present[r]);
-     if(deleted.length&&b.confirmDelete!==p.signature)return {blocked:true,deleted,signature:p.signature};
-     await fence();await run(j);
+     if(deleted.length&&b.confirmDelete!==p.signature){await beforeCommit(task);return {blocked:true,deleted,signature:p.signature};}
+     await fence();await run(j,false,task);
      ok(!j.error&&j.remote&&j.acks.has('point:'+p.id),'接力快照尚未校验，请稍后重试');
      await fence();await ctx.travel.verify(current);
      return {bundles,device:me,remote:j.remote,point:p.id,revision:row.revision,signature:p.signature,basisId:basis,basis,present};
@@ -351,10 +394,16 @@ export function cloudAPI(deps){
       }
       return {...x,method};
      });
+     const task=ctx.task;
+     if(task)Object.assign(task,{stage:2,transfer:true,direction:'receive',unit:'items',done:0,total:rows.filter(x=>!x.duplicate).length,received:0,reused:0,downloadAt:now()});
      const aligned=await alignBatch(ctx,rows,async x=>{
       const t=x.bundle;
       ok(validId(t.id));
-      return decode(j.key,await d.get(t.id),'qiyu/'+local.folder+'/'+t.key+'/'+t.code);
+      let bundle;
+      await receiveObject(d,{id:t.id,tag:t.code},task,96*1024**2,raw=>{
+       bundle=decode(j.key,raw,'qiyu/'+local.folder+'/'+t.key+'/'+t.code);
+      });
+      return bundle;
      },fence);
      return {aligned};
     }
@@ -368,23 +417,38 @@ export function cloudAPI(deps){
      const ids=b.settings.addons;
      ok(ids.every(id=>typeof id==='string')&&new Set(ids.map(logical)).size===ids.length,'请勿同时选择两个目录的同名扩展');
     }
+    if(['publish','release'].includes(b.cmd))j.relayBusy=true;
     const result=await relay({d,me,db,commit,vault:s.id,valid:ctx.valid,request:b,transfer,
      seal:(obj,id)=>encode(j.key,json(obj),'relay7/'+id),
      open:(buf,id)=>JSON.parse(decode(j.key,buf,'relay7/'+id))});
     return {...result,recheck:!!db.relay7?.recheck,applied:db.relay7?.applied,background:db.opts.background};
    }catch(e){
+    // A cancelled handoff must not silently enter the automatic backup
+    // queue when the ordinary background worker wakes up again.
+    if(j.relayBusy&&ctx.task?.cancelled&&db.beacons!==priorBeacons){
+     db.beacons=priorBeacons;
+     await commit();
+    }
     if(/^[\u4e00-\u9fff]/.test(e.message))ok(false,e.message.slice(0,160));
     throw e;
-   }
+   }finally{j.relayBusy=false;}
   }
   if(b.op==='cloudControl'){
    ok(j&&j.id===s.id&&ctx.db.cloud,'请先启用本仓库云备份');
-   ok(['pause','resume','speed'].includes(b.command));
+   ok(['pause','resume','cancel','speed'].includes(b.command));
+   ok(j.phase!=='index'||b.command==='speed','正在提交云端索引，请等待完成');
+   const wasHeld=j.cfg.hold;
    if(b.command==='speed'){
     ok(Object.hasOwn(lanes,b.speed));ctx.db.cloud.speed=b.speed;ctx.db.cloud.lanes76=true;
-   }else ctx.db.cloud.hold=b.command==='pause';
-   await ctx.commit();
+   }else{
+    ctx.db.cloud.hold=b.command!=='resume';
+    ctx.db.cloud.cancelled=b.command==='cancel';
+    // Stop issuing requests immediately, even while persisting the preference.
+    if(ctx.db.cloud.hold)j.cfg.hold=true;
+   }
+   try{await ctx.commit();}catch(e){j.cfg.hold=wasHeld;throw e;}
    Object.assign(j.cfg,ctx.db.cloud);
+   if(b.command==='cancel'){j.allowed=null;j.force=false;j.retry=0;j.error='';}
    if(b.command==='resume'){
     j.retry=j.pause=0;j.force=true;j.first||=now();
     if(!j.active)void run(j);
@@ -399,7 +463,7 @@ export function cloudAPI(deps){
     ok(['instant','smart','interval','manual'].includes(b.mode)&&['trash','keep','confirm'].includes(b.policy));
     ok([1,5,15,30,60].includes(b.minutes)&&Number.isInteger(b.days)&&b.days>=1&&b.days<=3650);
     ok(b.speed===undefined||Object.hasOwn(lanes,b.speed));
-    ctx.db.cloud={lanes76:true,speed:b.speed||speedOf(j?.cfg||{}),hold:!!j?.cfg.hold,account:a.account,mode:b.mode,policy:b.policy,minutes:b.minutes,days:b.days,env};
+    ctx.db.cloud={lanes76:true,speed:b.speed||speedOf(j?.cfg||{}),hold:!!j?.cfg.hold,cancelled:!!j?.cfg.cancelled,account:a.account,mode:b.mode,policy:b.policy,minutes:b.minutes,days:b.days,env};
    }else delete ctx.db.cloud;
    await ctx.commit();await arm(loc,folder,s,ctx.db,ctx.dir,env);
    return status(scope);
@@ -462,7 +526,17 @@ export function cloudAPI(deps){
   ok(b.op==='cloudRecover');
   const item=m.items.find(i=>i.id===b.entry);
   ok(item);download.prepare([item]);
-  try{return await ctx.recover(item,download(item));}finally{await download.close();}
+  const task=ctx.task;
+  if(task)Object.assign(task,{stage:2,transfer:true,direction:'receive',downloadAt:now(),received:0,reused:0,total:item.size,done:0});
+  async function* recover(){
+   for await(const raw of download(item)){
+    await task?.checkpoint();
+    yield raw;
+    if(task)task.done+=raw.length;
+   }
+   await beforeCommit(task);
+  }
+  try{return await ctx.recover(item,recover());}finally{await download.close();}
  }
  return {pre,action,arm};
 }

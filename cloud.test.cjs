@@ -12,7 +12,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  fs.mkdirSync(plugin,{recursive:true});
  for(const file of ['library.mjs','qiyu.mjs','guardian.mjs','relay.mjs','fingerprint.mjs','feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
  fs.writeFileSync(app+'/package.json',JSON.stringify({version:process.env.ST_TEST_VERSION||'1.19.0'}));
- const routes={};const nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
+ const routes={};let nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
  await nest.init({post:(route,fn)=>routes[route]=fn});
  const auth={};let activeRoot=root;
  async function request(route,body){
@@ -100,10 +100,13 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    await call('cloudControl',{command:'speed',speed});
    wait=true;peak=0;await control('resume');await until(()=>active===limit);
    await delay(50);assert.equal(peak,limit);
-   await control('pause');wait=false;await idle();
+   await control(speed==='fast'?'cancel':'pause');wait=false;
+   const stopped=await idle();
+   assert(stopped.paused);
+   if(speed==='fast')assert(stopped.cancelled);
    files.clear();for(const [id,f] of seed)files.set(id,f);
   }
-  console.log('PASS eco 1, fast 8');
+  console.log('PASS eco 1, fast 8, cancel retains queue');
   peak=puts=0;
   await call('cloudControl',{command:'speed',speed:'balanced'});
   await control('pause');await call('cloudPush',{},true);
@@ -281,7 +284,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     }finally{inflight--;}
    };
    const publishing=api('publish',args75,true);
-   for(let i=0;i<500&&peak<8;i++)await delay(10);
+   for(let i=0;i<3000&&peak<8;i++)await delay(10);
    hold=false;
    await publishing;
    assert.equal(peak,8);assert.equal(inflight,0);
@@ -289,7 +292,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    const existing=count-1;assert(existing>=7);
    fail=false;hold=true;peak=count=0;
    const retry=api('publish',{...args75,speed:'eco'});
-   for(let i=0;i<500&&!count;i++)await delay(10);
+   for(let i=0;i<3000&&!count;i++)await delay(10);
    const progress=async x=>request('progress',{watch42:true,...x});
    const state=(await progress()).data.time.active;
    assert(state.reused>0);
@@ -311,26 +314,93 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    await api('publish',{...args75,...base(published)});assert.equal(count,before);
    Drive.prototype.put=put75;
    const get=Drive.prototype.get;
-   let gets=0,running=0,max=0;
+   let running=0,max=0,blocked=false;
+   const gets=[];
    Drive.prototype.get=async function(id,...args){
     if(!packs.some(p=>p.id===id))return get(id,...args);
-    gets++;max=Math.max(max,++running);
-    try{await delay(25);return await get(id,...args);}finally{running--;}
+    gets.push(id);max=Math.max(max,++running);
+    try{
+     for(let n=0;blocked&&n<3000;n++)await delay(10);
+     return await get(id,...args);
+    }finally{running--;}
    };
+   const until=async predicate=>{
+    for(let n=0;n<3000;n++){if(predicate())return;await delay(10);}
+    assert.fail('Timed out waiting for Drive workers, '+gets.length+' GETs, '+running+' running');
+   };
+   // No service singleton, vault key or in-memory read window survives this restart.
+   // Keep the same disk, mocked Drive and PC device marker, then acquire a new session.
+   async function restart(suffix){
+    await call('lock');await nest.exit();
+    const fresh=plugin+'-'+suffix;
+    fs.cpSync(plugin,fresh,{recursive:true});
+    const load=file=>import(require('node:url').pathToFileURL(fresh+'/'+file+'.mjs'));
+    const next=await load('drive');
+    for(const op of ['list','folder','put','get'])next.Drive.prototype[op]=Drive.prototype[op];
+    nest=await load('index');
+    await nest.init({post:(route,fn)=>routes[route]=fn});
+    await use(pc,pcId);
+   }
    await call('lock');await use(pc,pcId);
    const receive={...base(await api("open",base(published))),rules:args75.rules,confirm:true};
+   const pcOnly='assets/local-only.txt';
+   pcPut(pcOnly,'keep until commit');
    for(const mirror of [true,false]){
-    gets=max=0;
+    gets.length=max=0;
     const args={...receive,mirror};
     const plan=await api('plan',args);
-    assert.equal(gets,0);
-    await api('apply',{...args,planToken:plan.token});
-    assert.equal(max,8);assert.equal(running,0);assert.equal(gets,packs.length);
+    assert.equal(gets.length,0);
+    blocked=true;
+    const pending=api('apply',{...args,planToken:plan.token},true);
+    await until(()=>running===8);
+    const current=JSON.parse(JSON.stringify((await progress()).data.time.active));
+    assert(current.transfer&&current.stage===2);
+    assert.equal(current.direction,'receive');
+    for(const secret of [tmp,password,auth.token,auth.handle,pcOnly,'cacheDir','clearDownloads','checkpoint'])
+     assert(!JSON.stringify(current).includes(secret),'private task state reached progress API');
+    const id=current.id;
+    const control=(shelfControl,extra)=>progress({shelfControl,taskId:id,...extra});
+    assert.equal((await control('cancel',{taskId:'stale'})).code,403);
+    assert.equal((await control('pause',{handle:'wrong'})).code,403);
+    assert.equal((await control('pause')).code,200);
+    assert.equal((await progress({keepPause:id})).code,200);
+    blocked=false;await until(()=>running===0);await delay(350);
+    assert.equal(gets.length,8,'paused receive scheduled a new GET');
+    const paused=(await progress()).data.time.active;
+    assert(paused.pausedAt);
+    assert.equal((await control('cancel')).code,200);
+    await pending;
+    assert.equal((await control('resume')).code,403);
+    assert.equal(running,0);
+    assert.equal(read(pcOnly),'keep until commit');
+    assert(!fs.existsSync(pc+'/assets/large.png'));
+    assert(!fs.existsSync(pc+'/assets/123.txt'));
+    await restart(mirror?'mirror':'increment');
+    const freshPlan=await api('plan',args);
+    assert.deepEqual(freshPlan.changes,plan.changes);
+    blocked=true;
+    const resumed=api('apply',{...args,planToken:freshPlan.token});
+    await until(()=>running>0);
+    const taskId=(await progress()).data.time.active.id;
+    assert.notEqual(taskId,id);
+    assert.equal((await control('cancel')).code,403);
+    assert.equal((await control('pause',{taskId})).code,200);
+    blocked=false;await until(()=>running===0);await delay(350);
+    const resumedState=(await progress()).data.time.active;
+    assert(resumedState.pausedAt&&resumedState.reused>0);
+    assert.equal((await control('resume',{taskId})).code,200);
+    await resumed;
+    assert.equal(max,8);assert.equal(running,0);
+    assert.deepEqual(gets.slice().sort(),packs.map(p=>p.id).sort(),'verified pack downloaded twice');
     assert(fs.readFileSync(pc+'/assets/large.png').equals(big));
     assert.equal(read('assets/123.txt'),'small-123');
+    assert.equal(fs.existsSync(pc+'/'+pcOnly),!mirror);
     await call('timeRollback');
+    assert.equal(read(pcOnly),'keep until commit');
+    assert(!fs.existsSync(pc+'/assets/large.png'));
    }
    Drive.prototype.get=get;
+   console.log('PASS 7.7 mirror + incremental pause, cancel, auth, stale ID, plugin restart, no repeated GETs, atomic apply and rollback');
    console.log('PASS 7.6 measured 8 simultaneous PUTs, 8 simultaneous GETs for mirror and increment, exact restore and rollback');
    console.log('PASS 7.5 pause, auth, resume, encrypted read and dedup:',packs.length,'packs for 225 blocks,',existing,'reused');
    await call('lock');await nest.exit();console.log('PASS 7.4 phone -> PC mirror, scan, integrity, rollback, isolation, references and preview');return;
@@ -367,7 +437,10 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   if(extra){
    await call('cloudRelay',{head,cmd:'publish',share:[{key:'前端/sample',code:'stale'}],confirmCode:true},true);
    await call('cloudRelay',{head,cmd:'publish',share},true);
-   const publication=await relay('publish',{share,confirmCode:true});
+   const publication=await require('./relay-transfer.cjs')({Drive,files,request,method:'put',
+    abort:()=>call('cloudRelay',{cmd:'publish',share,head,confirmCode:true},true),
+    verify:async()=>assert(!(await relay('status')).ref),
+    retry:()=>relay('publish',{share,confirmCode:true})});
    assert.equal(publication.ref.bundles.length,2);
   }
   const released=await relay('release');
@@ -383,7 +456,10 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    const args={cmd:'align',head,confirm:true,planToken:plan.token,rows};
    await call('cloudRelay',{...args,planToken:'expired'},true);
    await call('cloudRelay',{...args,confirm:false},true);
-   const aligned=await relay('align',args);
+   const aligned=await require('./relay-transfer.cjs')({Drive,files,request,method:'get',
+    abort:()=>call('cloudRelay',args,true),
+    verify:async()=>assert(!fs.existsSync(pc+'/extensions/sample/index.js')),
+    retry:()=>relay('align',args)});
    assert.equal(aligned.aligned.count,2);
    assert.equal(fs.readFileSync(pc+'/extensions/sample/index.js','utf8'),'// only-in-encrypted-bundle-789');
    assert(fs.existsSync(pc+'/extensions/other/manifest.json'));
@@ -595,7 +671,31 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  for(const f of damaged)f.raw[0]^=1;
  await call('cloudRecover',args,true);
  for(const f of damaged)f.raw[0]^=1;
+ const oldGet=Drive.prototype.get;
+ let holdHistory=true,historyGets=0;
+ Drive.prototype.get=async function(id,...params){
+  if(damaged.some(f=>f.id===id)){
+   historyGets++;
+   for(let i=0;holdHistory&&i<3000;i++)await delay(10);
+  }
+  return oldGet(id,...params);
+ };
+ const interrupted=call('cloudRecover',args,true);
+ for(let i=0;!historyGets&&i<3000;i++)await delay(10);
+ const historyState=(await request('progress',{watch42:true})).data.time.active;
+ assert(historyState.transfer&&historyState.direction==='receive');
+ const historyControl=shelfControl=>request('progress',{watch42:true,taskId:historyState.id,shelfControl});
+ assert.equal((await historyControl('pause')).code,200);
+ holdHistory=false;await delay(250);
+ assert((await request('progress',{watch42:true})).data.time.active.pausedAt);
+ assert.equal((await historyControl('cancel')).code,200);
+ await interrupted;
+ assert.equal(historyGets,1);
+ await call('lock');auth.handle=(await call('unlock',{password})).handle;
  const restored=await call('cloudRecover',args);
+ assert.equal(historyGets,1,'history recovery fetched a verified pack twice');
+ Drive.prototype.get=oldGet;
+ console.log('PASS history pause/cancel and restore after relocking without repeating the GET');
  assert((await call('timeExport',{entry:restored.id})).equals(Buffer.from(log('original-secret'))));
  assert(!fs.existsSync(root+'/'+chat));await nest.exit();
  global.fetch=localFetch;

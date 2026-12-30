@@ -1,7 +1,7 @@
 // Encrypted Drive collections. Both file paths and display labels stay inside the catalog.
 import {randomBytes,randomUUID,createHmac} from 'node:crypto';
 import {allocate,once} from './relay.mjs';
-import {digest,readWindow,parallelism} from './drive.mjs';
+import {digest,readWindow,parallelism,retryTransfer} from './drive.mjs';
 import {promisify} from 'node:util';
 import {gzip,gunzip} from 'node:zlib';
 const zip=promisify(gzip),unzip=promisify(gunzip);
@@ -154,12 +154,31 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
  const mac=(lib,raw)=>createHmac('sha256',lib.key).update(raw).digest('hex');
  const limit=1024*1024;
  let shared;
- async function* read(lib,file,cache,window){
+ const legacyKeys=new WeakMap();
+ const checkLegacy=(part,data)=>{
+  const lib=legacyKeys.get(part);
+  ok(lib,'分块来源异常');
+  decode(lib.key,data,aad(lib.uid,part.tag));
+ };
+ async function* read(lib,file,cache,window,legacy){
   let total=0;
-  const pool=window||readWindow(d,file.parts.filter(p=>!cache?.has(p.tag)),ctx.task);
+  if(!window)for(const part of file.parts)if(!part.pack)legacyKeys.set(part,lib);
+  const pool=window||readWindow(d,file.parts.filter(p=>!cache?.has(p.tag)&&!legacy?.has(p.tag)),ctx.task,checkLegacy);
   try{
   for(const part of file.parts){
+   await ctx.task?.checkpoint?.();
    let raw=cache?.get(part.tag);
+   if(!raw&&legacy?.has(part.tag)){
+    // The 7.6 staging store had no download journal. Every candidate is
+    // independently authenticated, and a missing/stale match falls back to Drive.
+    try{
+     const candidate=await ctx.readLegacy(legacy.get(part.tag));
+     if(mac(lib,candidate)===part.tag){
+      raw=candidate;
+      if(ctx.task)ctx.task.legacyReused=(ctx.task.legacyReused||0)+raw.length;
+     }
+    }catch{}
+   }
    if(!raw){
     let data;
     if(part.pack){
@@ -170,7 +189,9 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
     }else data=await pool.get(part);
     raw=await unzip(decode(lib.key,data,aad(lib.uid,part.tag)),{maxOutputLength:262144});
    }
-   ok(mac(lib,raw)===part.tag,'云端分块校验失败');total+=raw.length;yield raw;
+   ok(mac(lib,raw)===part.tag,'云端分块校验失败');
+   await ctx.task?.checkpoint?.();
+   total+=raw.length;yield raw;
   }
   ok(total===file.size,'文件长度不匹配');
   }finally{if(!window)await pool.close();}
@@ -190,12 +211,9 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   }
   const lanes=b.speed==='eco'?1:b.speed==='balanced'?4:parallelism;
   let batch=[],size=0,error;
-  if(task)Object.assign(task,{stage:2,done:0,total:files.reduce((n,x)=>n+x.size,0),sent:0,reused:0,uploadAt:Date.now(),pausedMs:0,lanes});
+  if(task)Object.assign(task,{transfer:true,direction:'send',stage:2,done:0,total:files.reduce((n,x)=>n+x.size,0),sent:0,reused:0,uploadAt:Date.now(),pausedMs:0,lanes});
   async function checkpoint(){
-   while(task?.pausedAt){
-    ok(Date.now()-task.pausedAt<600000,'暂停超过十分钟，已保留已上传的包，请重新发布以继续');
-    await new Promise(resolve=>setTimeout(resolve,200));
-   }
+   await task?.checkpoint?.();
    if(error)throw error;
   }
   async function send(rows){
@@ -204,7 +222,15 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
    if(!row){
     const data=Buffer.concat(rows.map(v=>v.data)),sha=digest(data);
     const name='pack75-'+key+'-'+mac(lib,bytes([key,sha]));
-    row=await d.put(lib.uid,name,data);
+    row=await retryTransfer(task,async attempt=>{
+     if(attempt){
+      // The last PUT may have completed before its response was lost.
+      const found=(await d.list(lib.uid)).find(x=>x.name===name&&x.sha256Checksum===sha);
+      if(found)return found;
+     }
+     await checkpoint();
+     return d.put(lib.uid,name,data);
+    });
     ok(row.sha256Checksum===sha,'上传合包校验失败');
     if(task)task.sent+=data.length;
    }else if(task)task.reused+=rows.reduce((n,v)=>n+v.credit,0);
@@ -245,7 +271,7 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
    await flush();
   }finally{await Promise.all(active);}
   await checkpoint();
-  if(task){ok(task.done===task.total,'上传统计异常');task.stage=3;}
+  if(task){ok(task.done===task.total,'上传统计异常');task.transfer=false;task.stage=3;}
   return results;
  }
  const item=a.files.find(f=>f.rel===b.rel);
@@ -254,8 +280,12 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   const image=/\.(png|jpe?g|webp|gif)$/i.exec(f.rel);
   ok(image||/\.(jsonl?|txt|md)$/i.test(f.rel)||f.rel.startsWith('@'),'暂不支持预览这种格式');
   ok(!image||f.size<=16*1024**2,'图片超过 16 MiB');
+  const task=ctx.task;
+  if(task)Object.assign(task,{transfer:true,direction:'receive',stage:2,received:0,reused:0,done:0,total:image?f.size:Math.min(f.size,1048576),pausedMs:0,downloadAt:Date.now()});
   const chunks=[];let n=0;
-  for await(const raw of read(lib,f)){chunks.push(raw);n+=raw.length;if(!image&&n>=1048576)break;}
+  for await(const raw of read(lib,f)){chunks.push(raw);n+=raw.length;if(task)task.done=Math.min(n,task.total);if(!image&&n>=1048576)break;}
+  await task?.checkpoint?.();
+  if(task){task.transfer=false;task.stage=3;}
   const raw=Buffer.concat(chunks);let text;
   if(image)text=card(raw)||'图片预览';
   else{
@@ -302,10 +332,12 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   const keys=[...rules.keys()].filter(k=>incoming.has(k)&&rules.get(k).accept!=='off').sort();
   ok(keys.length,'所选范围不在这次发布中');
   const include=r=>keys.includes(kind(r))&&pick(incoming.get(kind(r)),r)&&pick(rules.get(kind(r)),r);
-  const files=[];
+  const files=[],sources=new Map();
   for(const f of a.files){
    if(f.trash||!include(f.rel))continue;
-   const [,value]=await resolve(f);
+   const [lib,value]=await resolve(f);
+   sources.set(value.rel,lib);
+   for(const part of value.parts)if(!part.pack)legacyKeys.set(part,lib);
    ok(value.rel===f.rel&&ctx.permit(value.rel),'文件路径异常');
    files.push(value);
   }
@@ -320,7 +352,9 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
    ok(options.automatic?db.activeShelf===id&&hash(db.shelfRules[id])===hash(b.rules):b.confirm===true,'请确认接收');
    ok(!b.mirror||!options.automatic&&b.confirm&&(!a.device||a.device.id!==device.id),'初始化必须在另一台设备上手动确认');
   }
-  download.prepare=(items,dst)=>{
+  let legacy;
+  download.prepare=async(items,dst)=>{
+   legacy=await ctx.recoverLegacy?.(items,(rel,raw)=>mac(sources.get(rel),raw),rel=>sources.get(rel).uid);
    // Drain the shared window before reading a changed local file. Those
    // files need a private window after matching their local plaintext.
    let group=[];
@@ -334,13 +368,16 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   async function* download(f){
    const group=groups.get(f.rel);
    if(!group)await download.close();
-   else if(!shared)shared=readWindow(d,(function*(){for(const item of group)yield* item.parts;})(),ctx.task);
-   const [lib,source]=await resolve(a.files.find(x=>x.rel===f.rel));
+   else if(!shared)shared=readWindow(d,(function*(){
+    for(const item of group)for(const part of item.parts)
+     if(!legacy?.get(item.rel)?.has(part.tag))yield part;
+   })(),ctx.task,checkLegacy);
+   const lib=sources.get(f.rel);
    const cache=new Map();
    const local=group?null:await ctx.fromDisk(f.rel,"校验缓存");
    // Keep memory bounded even when a single chat spans many blocks.
    if(local&&local.size<=32*1024**2)for await(const raw of ctx.blocks(local))cache.set(mac(lib,raw),raw);
-   yield* read(lib,source,cache,shared);
+   yield* read(lib,f,cache,shared,legacy?.get(f.rel));
   }
   const keep=Object.fromEntries(Object.entries(old).filter(([rel])=>!include(rel)));
   const result=await travel.remote(options,{device:a.device,beacons:[point]},download,null,{
@@ -370,7 +407,7 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   ok(target===l||!target.data.files.some(x=>x.rel===f.rel),'目标库有同路径项目，请先核对');
   const copy={rel:f.rel,size:f.size,hash:f.hash};
   if(cmd==='share')copy.link={source:id,rel:f.rel};
-  else [copy.parts]=await transfer(target,[f],()=>read(lib,f));
+  else [copy.parts]=await transfer(target,[f],()=>read(lib,f),ctx.task);
   await fence(lib);
   if(target===l){delete item.link;Object.assign(item,copy);}
   else{

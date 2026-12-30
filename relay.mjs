@@ -139,7 +139,7 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
   const live=await log.latest(row.id);
   check(live.id===row.id&&live.owner===me&&local.epoch===live.epoch&&!live.waiting.length,'占用已变化，请暂停并重新核验');
  };
- let wait=0;const stale=[];
+ let wait=0,pulse;const stale=[];
  if(row.owner){
   const files=await d.list(folder);
   const pulses=files.filter(x=>x.name==='alive-'+row.epoch);
@@ -165,8 +165,14 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
   }
   check(pulses.length<=1);
   if(own&&local.epoch===row.epoch){
+   const epoch=row.epoch;
+   let pulseId=pulses[0]?.id;
+   pulse=async()=>{
+    const out=await d.put(folder,'alive-'+epoch,seal({at:clock(),nonce:randomUUID()},folder+'/pulse'),pulseId);
+    pulseId=out.id;
+   };
    if(!pulses.length||clock()-(local.last||0)>25000){
-    await d.put(folder,'alive-'+row.epoch,seal({at:clock(),nonce:randomUUID()},folder+'/pulse'),pulses[0]?.id);
+    await pulse();
     local.last=clock();await commit();
    }
   }else if(!own){
@@ -175,14 +181,26 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
    wait=Math.max(0,clock()-local.loss.at);
   }
  }
+ // A long or paused transfer owns the request lock and blocks ordinary
+ // status heartbeats. Renew this epoch only; the ledger remains authoritative.
+ async function withHeartbeat(){
+  let pending;
+  const timer=setInterval(()=>{
+   if(pending||!pulse)return;
+   pending=pulse().catch(()=>{}).finally(()=>{pending=null;});
+  },30000);
+  timer.unref();
+  try{return await transfer(row,cmd,fence);}
+  finally{clearInterval(timer);await pending;}
+ }
  let result={};
  if(cmd==='align'||cmd==='pull'||cmd==='preview'||cmd==='resolve'){
   await fence();check(row.ref,'还没有交接数据');
-  result=await transfer(row,cmd,fence);
+  result=await withHeartbeat();
  }else if(!['status','create','join'].includes(cmd)){
   let ref,settings;
   if(cmd==='release'||cmd==='publish'){
-   await fence();ref=await transfer(row,cmd,fence);await fence();
+   await fence();ref=await withHeartbeat();await fence();
    if(ref.unchanged)return {...view(),ready:true,unchanged:true};
    if(ref.blocked)return {...view(),ready:true,deletion:ref};
    const {basis,present,...small}=ref;

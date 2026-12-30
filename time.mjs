@@ -70,7 +70,7 @@ export function hint(scope){
 export function stopTime(scope){
  const job=live.get(scope);if(job){clearTimeout(job.wake);clearInterval(job.safety);clearTimeout(job.pulse);clearTimeout(job.follow);clearInterval(job.clock);for(const w of job.watch)w.close();job.key.fill(0);live.delete(scope);}
 }
-export function stopAll(){for(const scope of live.keys())stopTime(scope);stats.clear();}
+export function stopAll(){for(const state of stats.values())if(state.active?.transfer)state.active.cancelled=true;for(const scope of live.keys())stopTime(scope);stats.clear();}
 export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat:ok,space,exclusive,base}){
  const script=k=>typeof k==='string'&&(/^@script:[\w-]{1,128}$/.test(k)||/^@enabled:[\p{L}\p{N}_. -]{1,160}$/u.test(k));
  const valid=k=>script(k)||typeof k==='string'&&(allowed(k)||Object.hasOwn(fields,k));
@@ -156,6 +156,67 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
   async function material(item){
    const buffers=[];for await(const b of blocks(item))buffers.push(b);
    return Buffer.concat(buffers);
+  }
+  // 7.6 stored decrypted transfers as individually encrypted local history
+  // objects even before committing the rollback manifest. Only look for
+  // orphaned objects that predate the first 7.7 receive on this machine.
+  async function readLegacy(id){
+   const raw=await unpack(id,await read(object(id),block+4096));
+   ok(crypto.createHmac('sha256',master).update(raw).digest('hex')===id);
+   return raw;
+  }
+  async function recoverLegacy(items,tagFor,libraryOf){
+   const matches=new Map();
+   if(!items.length)return matches;
+   const marker=path.join(folder,'.legacy-receive77.json');
+   let limit;
+   try{
+    const saved=await readJson(marker);
+    if(saved)limit=saved.before;
+    else{
+     limit=exists?stamp():0;
+     await atomic(marker,{before:limit});
+    }
+   }catch{return matches;}
+   if(!Number.isSafeInteger(limit)||limit>stamp()||stamp()-limit>7*86400000)return matches;
+   const referenced=new Set([...db.items,...reserved(db)].flatMap(i=>i.parts));
+   const byLibrary=new Map();
+   for(const f of items){
+    const key=libraryOf(f.rel);
+    if(!byLibrary.has(key))byLibrary.set(key,{rel:f.rel,want:new Map()});
+    const {want}=byLibrary.get(key);
+    for(const {tag} of f.parts){
+     if(!want.has(tag))want.set(tag,new Set());
+     want.get(tag).add(f.rel);
+    }
+   }
+   task.legacyChecking=true;
+   try{
+    for(const name of await fs.readdir(dir)){
+     if(!byLibrary.size)break;
+     if(!/^[a-f0-9]{64}\.obj$/.test(name))continue;
+     const id=name.slice(0,-4);
+     if(referenced.has(id))continue;
+     await task.checkpoint();
+     let raw;
+     try{
+      const st=await stat(object(id));
+      if(!st?.isFile()||st.mtimeMs>=limit||st.nlink!==1)continue;
+      raw=await readLegacy(id);
+     }catch{continue;}
+     for(const [key,{rel,want}] of byLibrary){
+      const tag=tagFor(rel,raw),targets=want.get(tag);
+      if(!targets)continue;
+      for(const path of targets){
+       if(!matches.has(path))matches.set(path,new Map());
+       matches.get(path).set(tag,id);
+      }
+      want.delete(tag);
+      if(!want.size)byLibrary.delete(key);
+     }
+    }
+   }finally{task.legacyChecking=false;}
+   return matches;
   }
   async function storeBlock(b){
    const id=crypto.createHmac('sha256',master).update(b).digest('hex');
@@ -575,7 +636,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    return {cloudConfigured:!!db.cloud,running:job?.id===s.id,opts:db.opts,dir,custom,last:db.last,checked:db.checked,count:db.items.length,added:db.added,skipped:db.skipped,over:db.over,bytes:db.bytes,issue:job?.issue||job?.watchIssue};
   }
-  return {root,base,db,dir,task,unpack,blocks,fromDisk,permit,travel,valid,commit:async()=>{await prepare();await save();},
+  return {root,base,db,dir,task,recoverLegacy,readLegacy,unpack,blocks,fromDisk,permit,travel,valid,commit:async()=>{await prepare();await save();},
    recover:async(i,source)=>{
     await prepare();const v=publish(await ingest(i.rel,'云端找回',source,i,!i.favorite));
     v.pin=true;v.fromDrive=true;v.favorite=!!i.favorite;await save();return {id:v.id};
@@ -583,12 +644,37 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
  }
  async function invoke(root,loc,folder,s,b){
   const scope=loc.scope;
-  const source=b.op==='cloudShelf'?({scan:'扫描资料库',publish:'发布资料库',plan:'比较资料库',apply:'迁移'})[b.cmd]:{cloudPlan:'比较航标',timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
+  const source=b.op==='cloudRelay'?({release:'交接设备',publish:'发布接力',pull:'接收接力',resolve:'接收接力',align:'齐羽扩展传输'})[b.cmd]:
+   b.op==='cloudShelf'?({scan:'扫描资料库',publish:'发布资料库',plan:'比较资料库',apply:'迁移',copy:'复制文件',move:'移动文件',detach:'保存副本',preview:'预览文件'})[b.cmd]:
+   {cloudRecover:'找回历史',cloudPlan:'比较航标',timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
   const task=source?start(scope,source,b.op==='timeRestore'?4:1):null;
+  if(task){
+   task.pausedMs=0;
+   let lastSeen=0;
+   // The progress route exposes counters only, never vault paths, keys or closures.
+   Object.defineProperties(task,{
+    cacheDir:{value:folder},
+    keepAlive:{value:()=>{lastSeen=stamp();}},
+    checkpoint:{value:async()=>{
+     while(task.pausedAt&&!task.cancelled){
+      ok(stamp()-Math.max(task.pausedAt,lastSeen)<600000,'暂停后页面已离线超过 10 分钟，请重新打开原任务续传');
+      await new Promise(resolve=>setTimeout(resolve,120));
+     }
+     ok(!task.cancelled,'已取消传输。重新执行同一任务可复用已校验的数据。');
+    }}
+   });
+  }
   let ctx;
   try{
    ctx=await context(root,folder,s,task,scope);
-   if(b.op.startsWith('cloud')){const out=await cloud.action(loc,folder,s,ctx,b,env(root));finish(scope,task,ctx.db);return out;}
+   if(b.op.startsWith('cloud')){
+    const out=await cloud.action(loc,folder,s,ctx,b,env(root));
+    if(task){
+     task.transfer=false;
+     try{await task.clearDownloads?.();}catch{log(scope,'接收成功，缓存将在后续清理');}
+    }
+    finish(scope,task,ctx.db);return out;
+   }
    const result=await ctx.action(b,live.get(scope));
    if(['timeArm','timeSettings','timeMove'].includes(b.op)){
     stopTime(scope);await cloud.arm(loc,folder,s,ctx.db,ctx.dir,env(root));
@@ -693,7 +779,12 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    if(task){trace(scope).checked=ctx.db.checked;finish(scope,task,ctx.db);}
    return result;
-  }catch(e){finish(scope,task,null,true);throw e;}finally{ctx?.dispose();}
+  }catch(e){
+   if(task)task.transfer=false;
+   finish(scope,task,null,true);
+   ok(!task?.cancelled,'已取消传输。重新执行同一任务可复用已校验的数据。');
+   throw e;
+  }finally{ctx?.dispose();}
  }
  return {invoke,drop(scope,idle){if(!idle||!live.get(scope)?.background){stopTime(scope);stopCloud(scope);}}};
 }
