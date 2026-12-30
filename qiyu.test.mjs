@@ -51,6 +51,24 @@ try{
  await fs.writeFile(remote+'/secrets.json','{}');await assert.rejects(pack(source,a),/敏感/);
  await fs.symlink(remote,user+'/link','dir');
  await assert.rejects(alignBatch(target,[{...b,remote:{...a,id:'link'}}],read,quiet));
+ const late=user+'/late';
+ await fixture(late,'1');
+ await fs.mkdir(late+'/data');await fs.writeFile(late+'/data/value','before');
+ const local=await info(late,'late');
+ const updated={...row,local,remote:{...a,id:'Late'},id:'用户/Late'};
+ let count=0;
+ const writeLate=async()=>{if(!count++)await fs.writeFile(late+'/data/value','during');};
+ const after=await alignBatch(target,[updated],read,writeLate);
+ assert.equal(await fs.readFile(late+'/data/value','utf8'),'during');
+ assert.equal(await fs.readFile(after.backups[0].path+'/data/value','utf8'),'during');
+ const active=await info(late,'late');
+ assert(!compare(env(active),env(updated.remote),[],'ask',{},true).blocked);
+ let calls=0;
+ await assert.rejects(alignBatch(target,[{...updated,local:active}],read,async()=>{
+  if(++calls===2){await fs.writeFile(late+'/data/value','after');throw Error('stop');}
+ }),/stop/);
+ assert.equal(await fs.readFile(late+'/data/value','utf8'),'after');
+ console.log('PASS case-only identity, live data preserved on install and rollback');
  const repo=dir+'/origin';
  const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
  await fixture(repo,'1');git(repo,'init','-b','topic/test');

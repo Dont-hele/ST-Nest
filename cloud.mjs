@@ -278,6 +278,8 @@ export function cloudAPI(deps){
      const p=await ctx.travel.record('接力 · '+cfg.preset.name,'relay',keys);
      const current=db.beacons.find(x=>x.id===p.id);
      ok(current.files.length,'范围为空，已暂停');
+     const missing=cfg.scripts.filter(id=>!current.files.some(f=>f.rel==='@script:'+id&&f.hash!==digest(json(null))));
+     ok(!missing.length,'来源缺少白名单脚本，已停止发布。请初始化酒馆助手或核对白名单 '+missing.join('、'));
      const items=uniqueSource(current.env,cfg.addons);
      if(b.share!==undefined){
       ok(Array.isArray(b.share)&&b.share.every(t=>items.some(a=>a.scope!=='后端'&&identity(a)===t.key&&a.code===t.code)),'所选扩展已变化，请重新扫描并核对直传范围');
@@ -334,10 +336,10 @@ export function cloudAPI(deps){
      },fence);
      return {aligned};
     }
-    if(cmd==='preview'||plan.alignment.blocked||cmd==='pull'&&(plan.manualOnly||!plan.baseline||row.review||cfg.scripts.length&&plan.changes.some(c=>c.rel.startsWith('@script:'))))return {plan};
+    if(cmd==='preview'||cmd==='pull'&&local.recheck||plan.alignment.blocked||cmd==='pull'&&(plan.manualOnly||!plan.baseline||row.review||cfg.scripts.length&&plan.changes.some(c=>c.rel.startsWith('@script:'))))return {plan};
     if(cmd==='resolve')ok(b.planToken===plan.token&&b.confirm===true,'预览已变，请重新核对');
     const out=await action(loc,folder,s,ctx,{...options,op:'cloudApply',token6:plan.token,resolve:b.resolve,automatic:cmd==='pull'},env,gate);
-    await fence();local.applied=proof;await commit();return {received:proof,changed:out.changed};
+    await fence();local.applied=proof;delete local.recheck;await commit();return {received:proof,changed:out.changed};
    };
    try{
     if(['create','configure'].includes(b.cmd)&&Array.isArray(b.settings?.addons)){
@@ -347,7 +349,7 @@ export function cloudAPI(deps){
     const result=await relay({d,me,db,commit,vault:s.id,valid:ctx.valid,request:b,transfer,
      seal:(obj,id)=>encode(j.key,json(obj),'relay7/'+id),
      open:(buf,id)=>JSON.parse(decode(j.key,buf,'relay7/'+id))});
-    return {...result,applied:db.relay7?.applied,background:db.opts.background};
+    return {...result,recheck:!!db.relay7?.recheck,applied:db.relay7?.applied,background:db.opts.background};
    }catch(e){
     if(/^[\u4e00-\u9fff]/.test(e.message))ok(false,e.message.slice(0,160));
     throw e;

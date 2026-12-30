@@ -186,6 +186,13 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   };
   setup(root,'phone');setup(pc,'pc');
   const extra=process.env.NEST_QIYU;
+  const newer=process.env.NEST_73;
+  if(newer){
+   const phoneSettings=JSON.parse(fs.readFileSync(root+'/settings.json'));
+   phoneSettings.extension_settings.tavern_helper.script.scripts=[{type:'folder',id:'F',name:'original',scripts:['shared','second'].map(id=>({id,type:'script',content:id}))}];
+   write('settings.json',JSON.stringify(phoneSettings));
+   fs.writeFileSync(pc+'/settings.json',JSON.stringify({private:'pc',extension_settings:{disabledExtensions:['third-party/other']}}));
+  }
   if(extra){
    fs.rmSync(pc+'/extensions/sample',{recursive:true});
    write('extensions/sample/index.js','// only-in-encrypted-bundle-789');
@@ -198,8 +205,15 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    const scanned=(await request('scan')).data;auth.token=scanned.token;
    return scanned.addons.filter(x=>x.scope==='用户'&&['sample','two'].includes(x.id)).map(x=>({key:'前端/'+x.id,code:x.code}));
   })()):[];
-  assert((await relay('create',{settings:{members:[phone,pcId],preset:{name:'test',keys:['chats']},addons:extra?['用户/sample','用户/two']:['用户/sample'],scripts:['shared']}})).joined);
+  assert((await relay('create',{settings:{members:[phone,pcId],preset:{name:'test',keys:['chats']},addons:extra?['用户/sample','用户/two']:['用户/sample'],scripts:newer?['shared','second']:['shared']}})).joined);
   assert((await relay('enter')).ready);
+  if(newer){
+   const originalSettings=fs.readFileSync(root+'/settings.json');
+   write('settings.json','{}');
+   assert.match((await call('cloudRelay',{head,cmd:'release'},true)).error,/来源缺少/);
+   assert(!(await relay('status')).ref);
+   write('settings.json',originalSettings);
+  }
   if(extra){
    await call('cloudRelay',{head,cmd:'publish',share:[{key:'前端/sample',code:'stale'}],confirmCode:true},true);
    await call('cloudRelay',{head,cmd:'publish',share},true);
@@ -231,15 +245,46 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    fs.renameSync(glob+'/two',pc+'/extensions/two');
    ({plan}=await relay('pull'));
   }
+  if(newer){
+   fs.renameSync(pc+'/extensions/sample',pc+'/extensions/Sample');
+   ({plan}=await relay('pull'));assert(!plan.alignment.blocked);
+  }
   await relay('resolve',{confirm:true,planToken:plan.token,resolve:'source'});
+  if(newer){
+   await call('timeRollback');
+   assert(!fs.existsSync(pc+'/'+chat));
+   const check=await relay('status');assert(check.recheck&&!check.applied);
+   for(const cmd of ['publish','release'])await call('cloudRelay',{head,cmd},true);
+   const review=await relay('pull');assert(review.plan&&!review.received);
+   await relay('resolve',{confirm:true,planToken:review.plan.token,resolve:'source'});
+   assert(!(await relay('status')).recheck);
+  }
   assert.equal(fs.readFileSync(pc+'/'+chat,'utf8'),log('original-secret'));
   const local=JSON.parse(fs.readFileSync(pc+'/settings.json'));
   assert.equal(local.private,'pc');
+  if(newer){
+   assert.deepEqual(local.extension_settings.disabledExtensions,['third-party/other','third-party/Sample']);
+   const folder=local.extension_settings.tavern_helper.script.scripts[0];
+   assert.deepEqual(folder.scripts.map(s=>s.id).sort(),['second','shared']);
+   folder.name='new';fs.writeFileSync(pc+'/settings.json',JSON.stringify(local));
+  }else{
   assert.deepEqual(local.extension_settings.tavern_helper.script.scripts.map(x=>x.id),['pc','shared']);
   assert.deepEqual(local.extension_settings.disabledExtensions,['third-party/other','third-party/sample']);
+  }
   fs.writeFileSync(pc+'/'+chat,log('pc-new'));
   await relay('release');await call('lock');await use(root,phone);
-  await relay('status');await relay('enter');assert.equal((await relay('pull')).changed,1);
+  await relay('status');await relay('enter');
+  if(newer){
+   const back=await relay('pull');assert(back.plan);
+   await relay('resolve',{confirm:true,planToken:back.plan.token,resolve:'source'});
+   const folderName=()=>JSON.parse(fs.readFileSync(root+'/settings.json')).extension_settings.tavern_helper.script.scripts[0].name;
+   assert.equal(folderName(),'new');
+   await call('timeRollback');assert.equal(folderName(),'original');
+   const retry=await relay('pull');
+   await relay('resolve',{confirm:true,planToken:retry.plan.token,resolve:'source'});
+   assert.equal(folderName(),'new');
+   console.log('PASS rollback barrier, missing script guard, cold start, case insensitive switches, multi-script rename and undo');
+  }else assert.equal((await relay('pull')).changed,1);
   assert.equal(fs.readFileSync(root+'/'+chat,'utf8'),log('pc-new'));
   assert(![...files.values()].some(f=>f.raw?.includes('pc-new')));
   await nest.exit();global.fetch=localFetch;console.log('PASS encrypted phone → PC → phone, first-use review and incremental handoff');return;

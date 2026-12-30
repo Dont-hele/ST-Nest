@@ -40,7 +40,7 @@ export function compare(local,remote,ignore,policy='keep',choices={},relayMode=f
   const sameBranch=!a||!b||a.branch===undefined||b.branch===undefined||a.branch===b.branch;
   const same=sameBranch&&a&&b&&a.version===b.version&&a.code&&a.code===b.code;
   const revisionMismatch=relayMode&&a?.state==='clean'&&b?.state==='clean'&&a.revision!==b.revision;
-  if(!same||action!=='keep'||duplicate||revisionMismatch||relayMode&&a?.id!==b?.id){
+  if(!same||action!=='keep'||duplicate||revisionMismatch){
    const direct=!!b&&(!right||!b.revision||b.state!=='clean'||!!a&&(a.state!=='clean'||!left));
    diff.push({id:label,local:briefAddon(a),remote:briefAddon(b),action,direct,...(duplicate?{duplicate:briefAddon(duplicate)}:{})});
   }
@@ -123,7 +123,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   finally{fs.closeSync(fd);}
   return h.digest('hex');
  }
- async function write(rel,expected,item){
+ async function write(rel,expected,item,scripts){
   let data=virtual(rel)&&item?await material(item):null;
   ok(permit(rel));
   let file=root,source;
@@ -134,15 +134,19 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    source=JSON.parse(fs.readFileSync(file));
    const prev={},next=JSON.parse(data);
    if(rel.startsWith('@enabled:')){
-    const id='third-party/'+rel.slice(9),cfg=source.extension_settings??={};
+    const name=rel.slice(9),cfg=source.extension_settings??={};
+    const id='third-party/'+(env()?.addons?.find(a=>a.scope!=='后端'&&fold(a.id)===fold(name))?.id||name);
     const list=cfg.disabledExtensions??[];
-    ok(Array.isArray(list)&&typeof next==='boolean'&&hash(JSON.stringify(!list.includes(id)))===expected,'扩展开关已变化');
-    cfg.disabledExtensions=next?list.filter(x=>x!==id):[...new Set([...list,id])];
+    ok(Array.isArray(list)&&typeof next==='boolean'&&hash(JSON.stringify(!list.some(x=>fold(x)===fold(id))))===expected,'扩展开关已变化');
+    const rest=list.filter(x=>fold(x)!==fold(id));cfg.disabledExtensions=next?rest:[...rest,id];
    }else if(rel.startsWith('@script:')){
-    const id=rel.slice(8);
-    ok(hash(JSON.stringify(scriptRows(source).get(id)||null))===expected,'脚本已变化');
-    putScript(source,id,next);
-    ok(hash(JSON.stringify(scriptRows(source).get(id)||null))===item.hash,'脚本文件夹冲突，请先手动核对');
+    // Renaming one folder changes the projection of every selected sibling.
+    const batch=scripts||[{id:rel.slice(8),expected,next,target:item.hash}];
+    const prior=scriptRows(source);
+    for(const row of batch)ok(hash(JSON.stringify(prior.get(row.id)||null))===row.expected,'脚本已变化');
+    for(const row of batch)putScript(source,row.id,row.next);
+    const result=scriptRows(source);
+    for(const row of batch)ok(hash(JSON.stringify(result.get(row.id)||null))===row.target,'脚本文件夹冲突，请先手动核对');
    }else{
    for(const field of fields[rel]){
     let obj=source;const parts=field.split('.'),key=parts.pop();
@@ -186,6 +190,15 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    recheck();fs.renameSync(temp,file);
   }finally{fs.rmSync(temp,{force:true});}
  }
+ async function writeScripts(rows){
+  if(!rows.length)return;
+  const batch=[];
+  for(const {rel,before,after} of rows){
+   ok(permit(rel)&&before&&after,'脚本快照不完整');
+   batch.push({id:rel.slice(8),expected:before.hash,next:JSON.parse(await material(after)),target:after.hash});
+  }
+  await write(rows[0].rel,rows[0].before.hash,rows[0].after,batch);
+ }
  async function undo(){
   const u=db.undo;ok(u,'暂无回退点');
   for(const {rel,before,after} of u.rows){
@@ -193,12 +206,16 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    ok(h===(before?.hash||null)||h===(after?.hash||null),'回退时检测到新编辑，保留现场');
    if(before)for await(const part of blocks(before))void part;
   }
-  u.pending=true;await save();
+  const scripts=[];u.pending=true;await save();
   for(const {rel,before,after} of [...u.rows].reverse()){
    const h=(await fromDisk(rel,null,null,false))?.hash||null;
    if(h===(before?.hash||null))continue;
    ok(h===(after?.hash||null),'回退时检测到新编辑，已暂停，请保留回退点');
-   await write(rel,h,before);
+   if(rel.startsWith('@script:'))scripts.push({rel,before:after,after:before});else await write(rel,h,before);
+  }
+  await writeScripts(scripts);
+  if(db.relay7?.applied){
+   delete db.relay7.applied;delete db.relay7.pending;db.relay7.recheck=true;
   }
   db.bases=u.bases;delete db.undo;await save();return {ok:true};
  }
@@ -245,11 +262,14 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    ok(permit(f.rel)&&!names.has(fold(f.rel))&&/^[a-f0-9]{64}$/.test(f.hash));
    src.set(f.rel,f);names.set(fold(f.rel),f.rel);
   }
+  // Older senders could encode an unavailable script as JSON null.
+  const skipped=gate?keys.filter(k=>k.startsWith('@script:')&&(!src.has(k)||src.get(k).hash===hash('null'))):[];
   const live=await inventory(keys),dst=new Map(live.map(i=>[i.rel,i]));
   for(const i of live)ok(!names.has(fold(i.rel))||names.get(fold(i.rel))===i.rel,'跨平台文件名冲突');
   const baseId=gate?.basis||digest([m.device.id,keys]),base=db.bases?.[baseId],changes=[];
   ok(['keep','mirror','increment'].includes(b.mode));
   for(const rel of new Set([...src.keys(),...dst.keys()])){
+   if(skipped.includes(rel))continue;
    const a=dst.get(rel)?.hash,c=src.get(rel)?.hash,prior=base?.[rel];
    if(a===c)continue;
    let type=!a?'新增':!c?'移入回退点':'覆盖';
@@ -263,8 +283,8 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   const token=digest([gate?.head,p.signature,baseId,b.mode,alignment,fingerprint(live),changes,db.undo?.at]);
   const deletion=changes.some(c=>c.type==='移入回退点');
   const settings=changes.some(c=>virtual(c.rel));
-  const manualOnly=deletion||settings||!!gate&&changes.some(c=>['characters','OpenAI Settings','worlds','QuickReplies'].includes(kind(c.rel)))||changes.some(c=>c.type==='冲突');
-  if(b.op==='cloudPlan')return {token,alignment,changes,baseline:!!base,manualOnly};
+  const manualOnly=!!skipped.length||deletion||settings||!!gate&&changes.some(c=>['characters','OpenAI Settings','worlds','QuickReplies'].includes(kind(c.rel)))||changes.some(c=>c.type==='冲突');
+  if(b.op==='cloudPlan')return {token,alignment,changes,skipped,baseline:!!base,manualOnly};
   ok(b.op==='cloudApply'&&token===b.token6,'预览已过期，请重新比较');
   ok(!alignment.blocked,'请先完成齐羽并重新扫描');
   ok(!db.undo?.pending,'请先回退未完成的任务');
@@ -303,7 +323,8 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    db.undo={at:Date.now(),pending:true,rows,bases:db.bases||{}};await save();
   }
   try{
-   for(const r of rows)await write(r.rel,r.before?.hash,r.after);
+   for(const r of rows)if(!r.rel.startsWith('@script:'))await write(r.rel,r.before?.hash,r.after);
+   await writeScripts(rows.filter(r=>r.rel.startsWith('@script:')));
    db.bases={...db.bases,[baseId]:Object.fromEntries([...src].map(([k,v])=>[k,v.hash]))};
    if(rows.length)db.undo.pending=false;
    await save();

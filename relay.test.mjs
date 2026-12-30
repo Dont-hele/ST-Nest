@@ -45,3 +45,21 @@ const obj={extension_settings:{tavern_helper:{script:{scripts:[{id:'one',type:'s
 putScript(obj,'two',{script:{id:'two',type:'script'},folder:{id:'dir',type:'folder'}});
 assert.equal(scriptRows(obj).get('one').script.content,'keep');assert.equal(scriptRows(obj).get('two').folder.id,'dir');
 console.log('PASS simultaneous claims, double lock, withdrawal, three devices, manual takeover only, stale writer blocked, script selection');
+// A vanished waiter cannot lock out the holder forever.
+files.clear();
+const P=client(a),Q=client(b),R=client(c);
+await P('create',{settings});
+for(const f of [Q,R]){await f();await f('join',{confirm:true});}
+await P('enter');await Q();await Q('enter');await Q();await P();
+const kick=()=>P('dismiss',{expired:[b],confirm:true});
+t+=179999;await assert.rejects(kick);
+t++;assert.deepEqual((await P()).stale,[b]);
+await Q();await assert.rejects(kick);
+t+=180000;await assert.rejects(P('dismiss',{expired:[b]}));
+assert((await kick()).ready);
+assert((await Q()).joined);
+await P('release');
+await P('configure',{settings:{...settings,members:[a,c]}});
+assert(!(await Q()).joined);
+for(const cmd of ['publish','release','pull','resolve'])await assert.rejects(Q(cmd),/不在接力组/);
+console.log('PASS stale waiter timeout, heartbeat recovery, explicit dismissal, removed peer rejection');

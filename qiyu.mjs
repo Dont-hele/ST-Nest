@@ -122,14 +122,14 @@ export async function alignBatch(ctx,rows,read,fence,clone=cloneExact){
     staged.push({dest,old:path.join(await work(x.duplicate),'copy-'+staged.length),x});continue;
    }
    if(l){
-    ensure(l.id===a.id,'目录名称大小写不同，请人工核对');
+    ensure(fold(l.id)===fold(a.id),'扩展目录名称不匹配');
     ensure(['none','clean'].includes(l.state),'本机有修改或 Git 异常，请先核对 '+l.id);
     await verify(ctx,l);
    }else await absent(ctx,a);
    const dest=await location(ctx,l||a,true),home=await work(l||a);
    const temp=path.join(home,'new-'+staged.length),old=l&&path.join(home,'old-'+staged.length);
    await fs.mkdir(temp);
-   const item={x,dest,temp,old};staged.push(item);
+   const item={x,dest,temp,old,moves:[]};staged.push(item);
    if(x.method==='direct'){
     ensure(front(a.scope)&&x.bundle,'没有可校验的加密代码包 '+a.id);
     await unpack(temp,await read(x));
@@ -140,12 +140,7 @@ export async function alignBatch(ctx,rows,read,fence,clone=cloneExact){
    ensure((await addonHash(temp)).code===a.code,'代码指纹不匹配，停止安装 '+a.id);
    const meta=JSON.parse((await fs.readFile(path.join(temp,manifest),'utf8')).replace(/^\uFEFF/,''));
    ensure(meta&&typeof meta==='object'&&!Array.isArray(meta));
-   if(l)for(const n of await fs.readdir(dest)){
-    if(!skip(n)||n==='.git'||await stat(path.join(temp,n)))continue;
-    const src=path.join(dest,n);
-    ensure(!(await fs.lstat(src)).isSymbolicLink(),'本机扩展含链接，请手动核对');
-    await fs.cp(src,path.join(temp,n),{recursive:true,verbatimSymlinks:true});
-   }
+
   }
   await fence();
   for(const it of staged){
@@ -162,21 +157,44 @@ export async function alignBatch(ctx,rows,read,fence,clone=cloneExact){
    done.push(it);
    if(temp){
     ensure((await addonHash(temp)).code===x.remote.code,'暂存目录已变化，取消本次对齐');
+    // Transfer the original live entries, not an earlier copy. Open handles
+    // continue to refer to the active data after the swap.
+    if(old)for(const name of await fs.readdir(old)){
+     if(!skip(name)||name==='.git')continue;
+     const src=path.join(old,name),to=path.join(temp,name);
+     if(await stat(to)){
+      ensure(!/^(data|logs|backups)$/i.test(name),'新版本包含同名数据目录，请手动核对');
+      continue;
+     }
+     ensure(!(await fs.lstat(src)).isSymbolicLink(),'本机扩展含链接，请手动核对');
+     await fs.rename(src,to);it.moves.push(name);
+     await fs.cp(to,src,{recursive:true,verbatimSymlinks:true});
+    }
     await fs.rename(temp,dest);it.installed=true;
    }
   }
   await fence();
   return {count:done.length,backups:done.filter(i=>i.old).map(i=>({id:i.x.id,path:i.old})),restart:done.some(i=>i.x.remote.scope==='后端')};
  }catch(e){
+  let failed=false;
   for(const it of done.reverse()){
    try{
     if(it.installed)await fs.rename(it.dest,it.temp);
+    for(const name of it.moves||[]){
+     const src=path.join(it.old,name);
+     if(await stat(src))await fs.rename(src,path.join(path.dirname(it.old),'snapshot-'+done.indexOf(it)+'-'+it.moves.indexOf(name)));
+     await fs.rename(path.join(it.temp,name),src);
+    }
     if(it.old)await fs.rename(it.old,it.dest);
-   }catch{throw Error('回退未完成，请保留备份 '+[...homes.values()].join(' '));}
+   }catch{failed=true;}
+  }
+  if(failed){
+   for(const it of staged)it.keep=true;
+   throw Error('回退未完成，请保留备份 '+[...homes.values()].join(' '));
   }
   throw e;
  }finally{
-  for(const it of staged)if(it.temp)await fs.rm(it.temp,{recursive:true,force:true}).catch(()=>{});
+  for(const it of staged)if(it.temp&&!it.keep)await fs.rm(it.temp,{recursive:true,force:true}).catch(()=>{});
   for(const dir of homes.values())await fs.rmdir(dir).catch(()=>{});
  }
 }

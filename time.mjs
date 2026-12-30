@@ -262,7 +262,10 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    ok(mark(st)===mark(await fs.lstat(file)),'读取期间文件已变动，请重试');
    if(!virtual)return raw;
    const source=JSON.parse(raw),out={};
-   if(rel.startsWith('@enabled:'))return json(!(source.extension_settings?.disabledExtensions||[]).includes('third-party/'+rel.slice(9)));
+   if(rel.startsWith('@enabled:')){
+    const id=('third-party/'+rel.slice(9)).normalize('NFC').toLowerCase();
+    return json(!(source.extension_settings?.disabledExtensions||[]).some(x=>x.normalize('NFC').toLowerCase()===id));
+   }
    if(script(rel))return json(scriptRows(source).get(rel.slice(8))||null);
    for(const field of fields[rel]){
     let value=field.split('.').reduce((x,k)=>x?.[k],source);

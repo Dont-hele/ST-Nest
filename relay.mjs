@@ -57,7 +57,7 @@ export function config(input,me,valid){
  check(!preset.keys.some(x=>/^@(script|enabled):/.test(x)));
  return {members,preset:{name:preset.name,keys:preset.keys.slice().sort()},addons,scripts,start:input.start!==false,live:input.live!==false};
 }
-export function decide(old,me,cmd,{wait=0,confirm=false,ref,settings}={}){
+export function decide(old,me,cmd,{wait=0,confirm=false,ref,settings,expired=[]}={}){
  const s=structuredClone(old);
  check(s.settings.members.includes(me),'本机未加入接力');
  const own=s.owner===me;
@@ -69,6 +69,9 @@ export function decide(old,me,cmd,{wait=0,confirm=false,ref,settings}={}){
   else if(!own&&!s.waiting.includes(me))s.waiting.push(me);
  }else if(cmd==='withdraw'){
   check(!own&&s.waiting.includes(me));s.waiting=s.waiting.filter(x=>x!==me);
+ }else if(cmd==='dismiss'){
+  check(own&&confirm===true&&expired.length&&expired.every(id=>s.waiting.includes(id)),'只能手动移除持续失联的等待设备');
+  s.waiting=s.waiting.filter(id=>!expired.includes(id));
  }else if(cmd==='take'){
   check(!own&&s.owner&&s.waiting.includes(me)&&confirm===true&&wait>=delay,'请等待原设备离线满三分钟并人工确认');
   s.waiting=s.waiting.filter(x=>x!==me);s.owner=me;s.epoch=randomUUID();s.review=true;
@@ -102,7 +105,7 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
   root={id:folder,name:name+first};
   db.relay7=local={folder,head:row.id};await commit();
  }
- if(!root){check(!local,'找不到原接力组，禁止自动重建');return {available:false};}
+ if(!root){check(cmd==='status','接力组不存在，请重新读取');check(!local,'找不到原接力组，禁止自动重建');return {available:false};}
  const folder=root.id;
  check(!local||local.folder===folder,'接力组身份变化，请检查云端');
  const log=ledger(d,folder,root.name.slice(name.length),seal,open);
@@ -110,12 +113,13 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
  const member=row.settings.members.includes(me);
  const view=()=>({available:true,joined:!!local&&member,member,owner:row.owner,waiting:row.waiting,settings:row.settings,head:row.id,ref:row.ref,revision:row.revision,review:!!row.review});
  if(!local){
-  if(cmd!=='join')return view();
+  if(cmd!=='join'){check(cmd==='status','请先加入接力组');return view();}
   check(member&&request.confirm===true&&request.head===row.id,'请确认最新配置');
   db.relay7=local={folder,head:row.id};await commit();
  }
  if(!member){
   if(local.preset){delete local.preset;await commit();}
+  check(cmd==='status','本机不在接力组中，请重新读取');
   return view();
  }
  if(JSON.stringify(local.preset)!==JSON.stringify(row.settings.preset)){
@@ -135,9 +139,30 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
   const live=await log.latest(row.id);
   check(live.id===row.id&&live.owner===me&&local.epoch===live.epoch&&!live.waiting.length,'占用已变化，请暂停并重新核验');
  };
- let wait=0;
+ let wait=0;const stale=[];
  if(row.owner){
-  const pulses=(await d.list(folder)).filter(x=>x.name==='alive-'+row.epoch);
+  const files=await d.list(folder);
+  const pulses=files.filter(x=>x.name==='alive-'+row.epoch);
+  // Observe each queued peer separately. A new ledger head resets the observation.
+  if(row.waiting.length){
+   const prefix='waiting-'+row.id+'-';
+   if(row.waiting.includes(me)){
+    const name=prefix+me,prior=files.find(f=>f.name===name);
+    if(!prior||clock()-(local.waitPulse||0)>=25000){
+     await d.put(folder,name,seal({nonce:randomUUID()},folder+'/waiting'),prior?.id);
+     local.waitPulse=clock();await commit();
+    }
+   }else if(own&&local.epoch===row.epoch){
+    const old=local.observations||[],seen=[];
+    for(const id of row.waiting){
+     const stamp=files.find(f=>f.name===prefix+id)?.sha256Checksum||'absent';
+     const record=old.find(i=>i.head===row.id&&i.id===id&&i.stamp===stamp)||{head:row.id,id,stamp,at:clock()};
+     seen.push(record);
+     if(clock()-record.at>=delay)stale.push(id);
+    }
+    if(JSON.stringify(old)!==JSON.stringify(seen)){local.observations=seen;await commit();}
+   }
+  }
   check(pulses.length<=1);
   if(own&&local.epoch===row.epoch){
    if(!pulses.length||clock()-(local.last||0)>25000){
@@ -164,7 +189,9 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
    local.pending={basis,present,point:ref.point};await commit();ref=small;
   }
   if(cmd==='configure')settings=config(request.settings,me,valid);
-  const state=decide(row,me,cmd,{wait,confirm:request.confirm,ref,settings});
+  const expired=cmd==='dismiss'?request.expired:[];
+  if(cmd==='dismiss')check(local.epoch===row.epoch&&Array.isArray(expired)&&expired.length&&expired.every(id=>stale.includes(id)),'等待设备已恢复或失联未满三分钟');
+  const state=decide(row,me,cmd,{wait,confirm:request.confirm,ref,settings,expired});
   if(cmd==='enter'&&own)check(local.epoch===row.epoch,'本机占用凭证已失效');
   if(JSON.stringify(state)!==JSON.stringify(row)){
    if(state.owner===me&&state.epoch!==local.epoch){local.claim=state.epoch;await commit();}
@@ -178,7 +205,7 @@ export async function relay({d,seal,open,db,commit,me,vault,valid,request,transf
    delete local.loss;await commit();
   }
  }
- return {...view(),wait,ready:row.owner===me&&local.epoch===row.epoch&&!row.waiting.length,...result};
+ return {...view(),wait,stale:stale.filter(id=>row.waiting.includes(id)),ready:row.owner===me&&local.epoch===row.epoch&&!row.waiting.length,...result};
 }
 
 // A script is projected by stable ID. Never serialize an unselected sibling.
@@ -198,10 +225,17 @@ export function scriptRows(source){
  return rows;
 }
 export function putScript(source,id,value){
- const tree=source?.extension_settings?.tavern_helper?.script?.scripts;
- check(Array.isArray(tree),'请先启用酒馆助手并完成初始化');
+ const cfg=source.extension_settings??={};
+ const helper=cfg.tavern_helper??={};
+ const group=helper.script??={};
+ const tree=group.scripts??=[];
+ check(Array.isArray(tree),'酒馆助手脚本结构异常');
  const old=scriptRows(source).get(id);
  if(value)check(value.script.id===id&&value.script.type==='script'&&(!value.folder||value.folder.type==='folder'&&value.folder.id&&!value.folder.scripts));
+ if(value?.folder){
+  const i=tree.findIndex(x=>x.type==='folder'&&x.id===value.folder.id);
+  if(i>=0)tree[i]={...value.folder,scripts:tree[i].scripts};
+ }
  const list=f=>f?tree.find(x=>x.type==='folder'&&x.id===f.id)?.scripts:tree;
  if(old&&value&&old.folder?.id===value.folder?.id){
   const peers=list(old.folder);peers[peers.indexOf(old.script)]=value.script;
