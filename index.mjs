@@ -1,3 +1,4 @@
+import {inspectGit,classify} from './feathers.mjs';
 import {status as driveState,closeCloud} from './cloud.mjs';
 import {vaultAPI} from './vault.mjs';
 import fs from 'node:fs/promises';
@@ -9,7 +10,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.6.1';
+const version='0.1.0-alpha.6.2';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -29,6 +30,10 @@ async function gitInfo(){
    const [plus,minus,file]=line.split('\t');
    return {file,plus,minus};
   }):[];
+  if(changes.length){
+   const labels=classify(await run('diff','--no-ext-diff','--no-textconv','--no-color','HEAD','--','public').catch(()=>''));
+   for(const x of changes)x.kind=labels.get(x.file)||'未知修改';
+  }
   return {commit,branch:clean(branch)||'分离 HEAD',changes};
  }catch{return null;}
 }
@@ -53,8 +58,13 @@ async function codeHash(dir){
    if(n.startsWith('.')||/^(node_modules|data|logs|backups)$/i.test(n))continue;
    const f=path.join(p,n),st=await fs.lstat(f);
    if(st.isDirectory())await visit(f);
-   else if(st.isFile()&&st.nlink===1&&/\.(?:[cm]?js|html|css|ts)$|^(manifest|package)\.json$/i.test(n)&&st.size<=8388608){
-    h.update(JSON.stringify([path.relative(dir,f).split(path.sep).join('/'),(await fs.readFile(f,'utf8')).replaceAll('\r\n','\n')]));
+   else{
+    if(!st.isFile()||st.nlink!==1)throw Error('无法校验文件');
+    const data=createHash('sha256');
+    if(st.size<=8388608&&/\.(?:[cm]?js|html|css|ts|json|md|txt|svg|ya?ml)$/i.test(n)){
+     data.update(new TextDecoder('utf-8',{fatal:true}).decode(await fs.readFile(f)).replaceAll('\r\n','\n'));
+    }else for await(const chunk of (await fs.open(f,'r')).createReadStream())data.update(chunk);
+    h.update(JSON.stringify([path.relative(dir,f).split(path.sep).join('/'),data.digest('hex')]));
    }
   }
  }
@@ -91,29 +101,18 @@ async function scan(root, collect){
    dir=path.join(dir,name);
    try{const st=await fs.lstat(dir);if(!st.isDirectory()){issues.links++;return;}}catch(e){if(e.code!=='ENOENT')issues.unreadable++;return;}
   }
+  const pending=[];
   for(const ent of await fs.readdir(dir,{withFileTypes:true})){
    if(ent.name.startsWith('.')||ent.name==='node_modules')continue;
    if(ent.isSymbolicLink()){if(scope!=='用户')issues.links++;continue;}
    if(ent.isDirectory()){
     const target=path.join(dir,ent.name);
     const meta=await metadata(target,server?'package.json':'manifest.json');
-    let revision='',source='',dirty=false;
-    try{
-     const dot=path.join(target,'.git'),st=await fs.lstat(dot);
-     if(st.isDirectory()){
-      dirty=true;
-      const read=async name=>{const file=path.join(dot,name),s=await fs.lstat(file);return s.isFile()&&s.size<131072?(await fs.readFile(file,'utf8')).trim():'';};
-      const head=await read('HEAD'),ref=head.match(/^ref: (refs\/heads\/[a-z0-9._/-]+)$/i);
-      const value=ref&&!ref[1].includes('..')?await read(ref[1]):head;
-      if(/^[0-9a-f]{40,64}$/i.test(value))revision=value.slice(0,12);
-      const repo=(await read('config')).match(/url\s*=\s*[^\s]*github\.com[/:]([\w.-]+\/[\w.-]+)/i);
-      if(repo)source=repo[1].replace(/\.git$/,'');
-      if(revision&&source)dirty=!!(await promisify(execFile)('git',['--no-optional-locks','-c','core.fsmonitor=false','status','--porcelain','--untracked-files=normal'],{cwd:target,timeout:3500,windowsHide:true})).stdout.trim();
-     }
-    }catch{}
-    addons.push({scope,id:ent.name,version:clean(meta?.version)||'未知',revision,source,dirty,code:await codeHash(target).catch(()=>null)});
+    pending.push((async()=>({scope,id:ent.name,version:clean(meta?.version)||'未知',...await inspectGit(target),code:await codeHash(target).catch(()=>null)}))());
+    if(pending.length===4)addons.push(...await Promise.all(pending.splice(0)));
    }else if(server&&ent.isFile()&&/\.m?js$/i.test(ent.name))addons.push({scope,id:ent.name,version:'未知'});
   }
+  addons.push(...await Promise.all(pending));
  }
  const git=gitInfo();
  await walk(root,[]);
@@ -368,7 +367,7 @@ export async function init(router){
      const data=await scan(root);envs.set(root,{host:data.host,addons:data.addons});
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));

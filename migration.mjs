@@ -1,3 +1,4 @@
+import {canonical} from './feathers.mjs';
 // A beacon is an authenticated live inventory, independent of history retention.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,18 +8,29 @@ const digest=v=>hash(JSON.stringify(v));
 const fold=s=>s.normalize('NFC').toLowerCase();
 const brief=({files,env,...v})=>({...v,count:files.length,bytes:files.reduce((n,i)=>n+i.size,0)});
 export const reserved=db=>[...(db.beacons||[]).flatMap(x=>x.files),...(db.undo?.rows||[]).flatMap(x=>[x.before,x.after].filter(Boolean))];
-function compare(local,remote,ignore){
+export function compare(local,remote,ignore,policy='keep',choices={}){
+ if(!['keep','match','ask'].includes(policy))throw Error('无效的来源策略');
+ const sources=[];
  const key=i=>i.scope+'/'+i.id;
  const map=e=>new Map(e.addons.map(i=>[key(i),i]));
  const l=map(local),r=map(remote),diff=[];
  for(const id of new Set([...l.keys(),...r.keys()])){
   if(ignore.includes(id))continue;
   const a=l.get(id),b=r.get(id);
-  if(!a||!b||a.version!==b.version||a.code===null||a.code!==b.code||a.revision&&b.revision&&(a.source!==b.source||a.revision!==b.revision))diff.push({id,local:a,remote:b});
+  const left=canonical(a?.source),right=canonical(b?.source);
+  const different=!!(a&&b&&left!==right);
+  const choice=policy==='ask'?choices?.[id]:policy;
+  const action=different&&['keep','match'].includes(choice)?choice:different?'ask':'keep';
+  if(different)sources.push({id,left,right,action});
+  const same=a&&b&&a.version===b.version&&a.code&&a.code===b.code;
+  if(!same||action!=='keep'){
+   const direct=!!b&&(!right||!b.revision||b.state!=='clean'||!!a&&(a.state!=='clean'||!left));
+   diff.push({id,local:a,remote:b,action,direct});
+  }
  }
  const a=local.host.version,b=remote.host.version;
  const order=a.localeCompare(b,'en',{numeric:true});
- return {local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:a!==b||a==='未知'||!!diff.length};
+ return {policy,sources,local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:a!==b||a==='未知'||!!diff.length};
 }
 export function migration({root,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env,task,space}){
  const opts=db.beaconOpts||{auto:true,exit:true,follow:true,keys:[],presets:[]};
@@ -174,7 +186,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   const p=points.find(x=>x.id===b.point);ok(p,'航标已更新，请重新选择');
   const keys=keysOf(b.keys);ok(keys.every(k=>p.keys.includes(k)));
   ok(Array.isArray(b.ignore||[])&&(b.ignore||[]).every(i=>typeof i==='string'));
-  const alignment=compare(env(),p.env,b.ignore||[]);
+  const alignment=compare(env(),p.env,b.ignore||[],b.policy,b.automatic?{}:b.choices);
   const src=new Map(),names=new Map();
   ok(digest([p.keys,fingerprint(p.files),p.env])===p.signature,'航标清单不完整');
   for(const f of p.files){
