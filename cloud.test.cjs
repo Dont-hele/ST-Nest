@@ -70,6 +70,65 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  const password='test-pass-cloud-123';
  const v=await call('new',{name:'private-name',password,remember:true});
  auth.box=v.id;auth.handle=v.handle;
+ // A migration from an interrupted Alpha 5 upload. All files are synthetic.
+ if(process.env.NEST_SCALE_TEST==='1'){
+  for(let i=0;i<2384;i++)write('chats/sample/'+i+'.jsonl',log('entry '+i));
+  await call('timeCapture');
+  const prefs={enabled:true,mode:'manual',policy:'keep',days:30,minutes:15};
+  assert.equal((await call('cloudSettings',prefs)).speed,'balanced');
+  const rootDir=tmp+'/.migratory-nest/'+scan.scope+'/encrypted/'+v.id;
+  const objs=fs.readdirSync(rootDir,{recursive:true}).filter(f=>f.endsWith('.obj'));
+  assert.equal(objs.length,2386);
+  const remote=await Drive.prototype.folder('Nest5-'+v.id+'-'+auth.id);
+  for(const f of objs.slice(0,113))await Drive.prototype.put(remote,path.basename(f),fs.readFileSync(path.join(rootDir,f)));
+  const seed=structuredClone([...files]),original=Drive.prototype.put;
+  let active=0,peak=0,puts=0,wait=false,fail=false;
+  Drive.prototype.put=async function(...args){
+   active++;peak=Math.max(active,peak);puts++;
+   try{
+    while(wait)await delay(10);
+    await delay(12);
+    if(fail){fail=false;throw Error('offline');}
+    return await original(...args);
+   }finally{active--;}
+  };
+  const until=async fn=>{for(let n=0;n<1000;n++){const state=await call('driveStatus');if(fn(state))return state;await delay(10);}throw Error('timeout');};
+  const control=command=>call('cloudControl',{command});
+  const idle=()=>until(s=>!s.active);
+  await call('cloudControl',{command:'speed',speed:'wrong'},true);
+  for(const [speed,limit] of [['eco',1],['fast',8]]){
+   await call('cloudControl',{command:'speed',speed});
+   wait=true;peak=0;await control('resume');await until(()=>active===limit);
+   await delay(50);assert.equal(peak,limit);
+   await control('pause');wait=false;await idle();
+   files.clear();for(const [id,f] of seed)files.set(id,f);
+  }
+  console.log('PASS eco 1, fast 8');
+  peak=puts=0;
+  await call('cloudControl',{command:'speed',speed:'balanced'});
+  await control('pause');await call('cloudPush',{},true);
+  await call('lock');auth.handle=(await call('unlock',{password})).handle;
+  assert((await call('driveStatus')).paused);
+  wait=true;await control('resume');await until(()=>active===4);
+  await control('pause');wait=false;
+  const paused=await idle();assert(paused.paused);assert.equal(puts,4);
+  assert(![...files.values()].some(f=>f.name==='index.nest5'));
+  await call('lock');auth.handle=(await call('unlock',{password})).handle;
+  fail=true;await control('resume');assert((await idle()).error);assert.equal(active,0);
+  await call('cloudPush');const done=await idle();
+  assert.equal(done.pending,0);assert.equal(done.done,2387);assert.equal(peak,4);
+  assert(done.reused>=113+4*128);assert.equal(puts,20);
+  console.log('PASS balanced, interrupted, paused across lock, injected failure, retry. Total puts including failed attempt:',puts,'reused on last attempt:',done.reused);
+
+  await call('cloudPush');assert.equal((await idle()).reused,2386);assert.equal(puts,21);
+  write(chat,log('delta'));await call('timeCapture');await call('cloudPush');
+  assert.equal((await idle()).pending,0);assert.equal(puts,23);
+  const history=await call('cloudHistory',{remote,q:'alpha.jsonl'});assert.equal(history.total,2);
+
+  console.log('PASS unchanged: no block uploads. New chat version: one new object and one index.');
+  await nest.exit();global.fetch=localFetch;return;
+ }
+
  await call('timeCapture');
  const prefs={enabled:true,mode:'manual',policy:'trash',days:30,minutes:15};
  assert.equal((await call('cloudSettings',prefs)).pending,2);
@@ -99,7 +158,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  assert.equal((await call('cloudHistory',{remote})).total,2);
  await call('cloudSettings',prefs);await push();
  assert.equal((await call('cloudHistory',{remote,trash:true})).total,1);
- const oldBlock=[...files.values()].find(i=>i.name.endsWith('.obj'));
+ const oldBlock=[...files.values()].find(i=>i.name.endsWith('.pack'));
  assert(oldBlock);
  const pv=await call('preferences5',{remember:true,minutes:19});
  assert.equal(pv.minutes,19);assert(pv.ticket);
@@ -130,7 +189,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  await call('driveJoin',{remote,recovery:v.recovery});
  auth.handle=(await call('unlock',{password})).handle;
  const args={remote,entry:trash.items[0].id};
- const damaged=[...files.values()].filter(i=>i.name.endsWith('.obj'));
+ const damaged=[...files.values()].filter(i=>i.name.endsWith('.pack'));
  for(const f of damaged)f.raw[0]^=1;
  await call('cloudRecover',args,true);
  for(const f of damaged)f.raw[0]^=1;

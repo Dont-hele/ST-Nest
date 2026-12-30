@@ -6,6 +6,16 @@ const jobs=new Map(),now=()=>Date.now(),day=86400000;
 const json=x=>Buffer.from(JSON.stringify(x));
 const namePattern=/^Nest5-([a-f0-9-]{36})-([a-f0-9-]{36})$/;
 const hex=/^[a-f0-9]{64}$/;
+const packMax=1024*1024;
+const lanes={eco:1,balanced:4,fast:8};
+const speedOf=cfg=>Object.hasOwn(lanes,cfg.speed)?cfg.speed:'balanced';
+function metrics(j){
+ const rate=j.started&&j.sent?Math.round(j.sent*1000/Math.max(1,now()-j.started)):0;
+ const left=Math.max(0,j.planned-j.sent-j.reusedBytes);
+ return {speed:speedOf(j.cfg),paused:!!j.cfg.hold,phase:j.phase,rate:j.active?rate:0,
+  eta:j.active&&rate&&left?Math.ceil(left/rate):null,reused:j.reused||0,sent:j.sent||0,
+  retryIn:j.error&&j.cfg.mode!=='manual'?Math.max(0,Math.ceil((j.retry-now())/1000)):0};
+}
 const title='index.nest5';
 const err=e=>e.message==='auth'?'请检查账号或重新授权':e.message==='integrity'?'云端校验失败':e.message==='drive403'?'请检查 Drive 空间和授权范围':'连接中断或数据异常，待重试';
 const stamp=(item,db)=>[item.id,!!item.pin,!!item.favorite,db.seen[item.rel]?.deleted||0].join(':');
@@ -15,7 +25,7 @@ export function status(scope){
  const j=jobs.get(scope);
  if(!j)return {enabled:false};
  const q=pending(j);
- return {enabled:true,devices:j.devices,mode:j.cfg.mode,policy:j.cfg.policy,days:j.cfg.days,minutes:j.cfg.minutes,active:j.active,done:j.done,total:j.total,error:j.error,at:j.at,pending:q.length,bytes:q.reduce((n,i)=>n+i.size,0),approval:j.approval||0};
+ return {enabled:true,...metrics(j),devices:j.devices,mode:j.cfg.mode,policy:j.cfg.policy,days:j.cfg.days,minutes:j.cfg.minutes,active:j.active,done:j.done,total:j.total,error:j.error,at:j.at,pending:q.length,bytes:q.reduce((n,i)=>n+i.size,0),approval:j.approval||0};
 }
 export function stop(scope){
  const j=jobs.get(scope);
@@ -33,7 +43,7 @@ export function update(scope,db,dir){
  if(j.mark!==mark){j.mark=mark;j.changed=now();j.first||=j.changed;}
 }
 export function due(j,t){
- if(j.retry>t||j.active||j.closed||j.pause>t)return false;
+ if(j.cfg.hold||j.retry>t||j.active||j.closed||j.pause>t)return false;
  if(j.cfg.mode==='manual'&&!j.force)return false;
  if(!j.first)return !!j.maintenance&&t>=j.maintenance;
  return j.force||j.cfg.mode==='instant'||j.cfg.mode==='interval'&&t-j.first>=j.cfg.minutes*60000||
@@ -44,16 +54,16 @@ export function cloudAPI(deps){
  const drive=driveAPI(deps);
  const alive=j=>{if(j.closed)throw Error('closed');};
  const keyFor=(key,id)=>Buffer.from(crypto.hkdfSync('sha256',key,Buffer.from(id),'nest/cloud5',32));
- async function index(d,folder,key){
+ async function index(d,folder,key,listed){
   ok(validId(folder.id)&&namePattern.test(folder.name));
-  const rows=await d.list(folder.id),matches=rows.filter(f=>f.name===title);
+  const rows=listed||await d.list(folder.id),matches=rows.filter(f=>f.name===title);
   ok(matches.length===1,'索引缺失或重复，请先检查 Drive');
   const raw=await d.get(matches[0].id,96*1024**2);
   const doc=JSON.parse(raw);
-  ok(doc.v===5&&doc.h?.id===folder.name.split('-').slice(1,6).join('-'));
+  ok([5,52].includes(doc.v)&&doc.h?.id===folder.name.split('-').slice(1,6).join('-'));
   const read=k=>{
    const m=JSON.parse(decode(k,Buffer.from(doc.payload,'base64'),folder.name+JSON.stringify(doc.h)));
-   ok(m.v===5&&Array.isArray(m.items)&&m.device.id===folder.name.slice(-36));
+   ok(m.v===doc.v&&Array.isArray(m.items)&&m.device.id===folder.name.slice(-36));
    return m;
   };
   return {rows,id:matches[0].id,doc,read,meta:key?read(key):null};
@@ -99,7 +109,9 @@ export function cloudAPI(deps){
   j.timer=setInterval(()=>{if(due(j,now()))void run(j);},2000);j.timer.unref();
  }
  async function run(j,confirm=false){
-  if(j.active||j.closed)return;
+  if(j.active||j.closed||j.cfg.hold)return;
+  j.retry=0;
+  Object.assign(j,{started:0,sent:0,reused:0,reusedBytes:0,planned:0,phase:'scan'});
   j.active=true;j.done=j.total=0;j.error='';j.approval=0;
   try{
    const {cfg,loc}=j;
@@ -112,7 +124,7 @@ export function cloudAPI(deps){
    const folder=folders[0]||{name,id:await d.folder(name)};
    alive(j);
    const files=await d.list(folder.id);
-   const x=files.some(f=>f.name===title)?await index(d,folder,j.key):null;
+   const x=files.some(f=>f.name===title)?await index(d,folder,j.key,files):null;
    ok(x||!j.remote);
    const old=x?.meta||{items:[],refs:{},expired:[]};
    const byName=new Map(files.map(f=>[f.name,f])),refs={...old.refs};
@@ -148,42 +160,112 @@ export function cloudAPI(deps){
    }
    const wanted=new Set([...rows.values()].flatMap(i=>i.parts));
    j.total=wanted.size+1;
+   // Keep old verified objects in place, including uploads interrupted before index creation.
+   const packs=[];
+   let batch;
+   const readBlock=async part=>{
+    alive(j);
+    const file=path.join(j.dir,part+'.obj'),st=await stat(file);
+    ok(st?.isFile()&&st.size<=266240,'本地历史块缺失');
+    const raw=await fs.readFile(file);alive(j);
+    decode(j.blockKey,raw,'time4/'+j.id+'/'+part);
+    return raw;
+   };
+   const checkpoint=()=>{alive(j);if(j.cfg.hold)throw Error('paused');};
    for(const part of wanted){
-    alive(j);ok(hex.test(part));
-    const ref=refs[part],found=byName.get(part+'.obj');
-    if(!ref||!found||found.id!==ref.id||found.sha256Checksum!==ref.sha){
-     const file=path.join(j.dir,part+'.obj'),st=await stat(file);ok(st?.isFile()&&st.size<=266240);
-     const raw=await fs.readFile(file),sha=digest(raw);
-     const mk=Buffer.from(j.blockKey);
-     try{decode(mk,raw,'time4/'+j.id+'/'+part);}finally{mk.fill(0);}
-     if(ref&&ref.sha!==sha)throw Error('integrity');
-     const meta=found?.sha256Checksum===sha?found:await d.put(folder.id,part+'.obj',raw,found?.id);
-     refs[part]={id:meta.id,sha};
+    checkpoint();ok(hex.test(part));
+    const ref=refs[part],found=byName.get(ref?.pack?ref.pack+'.pack':part+'.obj');
+    if(ref&&found&&found.id===ref.id&&found.sha256Checksum===(ref.pack||ref.sha)){
+     j.done++;j.reused++;continue;
     }
-    j.done++;
+    const st=await stat(path.join(j.dir,part+'.obj'));
+    ok(st?.isFile()&&st.size>0&&st.size<=266240);
+    if(!ref?.pack&&found){
+     const sha=digest(await readBlock(part));
+     if(ref&&ref.sha!==sha)throw Error('integrity');
+     if(found.sha256Checksum===sha){
+      refs[part]={id:found.id,sha};j.done++;j.reused++;continue;
+     }
+    }
+    if(!batch||batch.size+st.size>packMax||batch.parts.length>=128){
+     batch={parts:[],size:0};packs.push(batch);
+    }
+    batch.parts.push(part);batch.size+=st.size;j.planned+=st.size;
    }
-   const garbage=[];
-   for(const [part,ref] of Object.entries(refs))if(!wanted.has(part)){garbage.push({part,...ref});delete refs[part];}
+   j.phase='transfer';j.started=now();
+   let cursor=0,failure;
+   async function worker(lane){
+    try{
+     while(!failure&&cursor<packs.length){
+      checkpoint();
+      if(lane>=lanes[speedOf(cfg)]){
+       await new Promise(resolve=>setTimeout(resolve,100));continue;
+      }
+      const group=packs[cursor++],buffers=[],slices=[];
+      let offset=0;
+      for(const part of group.parts){
+       checkpoint();if(failure)return;
+       const raw=await readBlock(part),sha=digest(raw);
+       if(refs[part]&&refs[part].sha!==sha)throw Error('integrity');
+       slices.push({part,offset,length:raw.length,sha});offset+=raw.length;buffers.push(raw);
+      }
+      ok(offset===group.size);
+      const bytes=Buffer.concat(buffers),hash=digest(bytes),single=slices.length===1;
+      const filename=single?slices[0].part+'.obj':hash+'.pack';
+      const found=byName.get(filename),reuse=found?.sha256Checksum===hash;
+      checkpoint();if(failure)return;
+      const meta=reuse?found:await d.put(folder.id,filename,bytes,found?.id);
+      if(!validId(meta.id)||meta.sha256Checksum!==hash)throw Error('integrity');
+      if(reuse){j.reused+=slices.length;j.reusedBytes+=bytes.length;}else j.sent+=bytes.length;
+      for(const {part,sha,offset,length} of slices)
+       refs[part]={id:meta.id,sha,...(single?{}:{pack:hash,offset,length})};
+      j.done+=slices.length;
+      if(speedOf(cfg)==='eco'&&cursor<packs.length&&!reuse)await new Promise(resolve=>setTimeout(resolve,400));
+     }
+    }catch(e){failure||=e;}
+   }
+   await Promise.all(Array.from({length:Math.min(8,packs.length)},(_,i)=>worker(i)));
+   if(failure)throw failure;
+   checkpoint();j.phase='index';
+   const garbage=new Map();
+   for(const [part,ref] of Object.entries(refs))if(!wanted.has(part)){garbage.set(ref.id,{part,...ref});delete refs[part];}
+   // A shared pack survives until its last referenced block expires.
+   for(const ref of Object.values(refs))garbage.delete(ref.id);
+   const v=Object.values(refs).some(ref=>ref.pack)?52:5;
    const h=header(await readJson(path.join(j.folder,'key.json')));ok(h.id===j.id);
-   const body={v:5,device:{id:j.device.id,name:j.device.name},at:t,env:j.env,items:[...rows.values()],refs,expired:[...expired]};
-   const raw=json({v:5,h,payload:encode(j.key,json(body),name+JSON.stringify(h)).toString('base64')});
-   ok(raw.length<=96*1024**2);alive(j);
+   const body={v,device:{id:j.device.id,name:j.device.name},at:t,env:j.env,items:[...rows.values()],refs,expired:[...expired]};
+   const raw=json({v,h,payload:encode(j.key,json(body),name+JSON.stringify(h)).toString('base64')});
+   ok(raw.length<=96*1024**2);checkpoint();
    const meta=await d.put(folder.id,title,raw,x?.id);
    if(digest(await d.get(meta.id))!==digest(raw))throw Error('integrity');
    alive(j);
    await atomic(j.file,{body:encode(j.key,json({acks,mark,header:digest(json(h)),remote:folder.id,account:cfg.account,device:j.device.id,at:t}),'receipt5').toString('base64')});
    j.acks=new Set(acks);j.at=t;j.done=j.total;j.remote=folder.id;j.maintenance=maintenance;j.retry=j.attempts=0;
    if(j.mark===mark){j.first=0;j.force=false;}
-   for(const r of garbage){
-    const f=byName.get(r.part+'.obj');alive(j);
-    if(f&&validId(r.id)&&f.id===r.id&&f.sha256Checksum===r.sha)
+   for(const r of garbage.values()){
+    const f=byName.get(r.pack?r.pack+'.pack':r.part+'.obj');alive(j);
+    if(f&&validId(r.id)&&f.id===r.id&&f.sha256Checksum===(r.pack||r.sha))
      await d.request('https://www.googleapis.com/drive/v3/files/'+r.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:'{"trashed":true}'});
    }
-  }catch(e){j.error=err(e);j.first||=now();j.retry=now()+Math.min(600000,15000*2**Math.min(j.attempts++,6));}
-  finally{j.active=false;}
+  }catch(e){if(e.message==='paused'||j.closed)return;j.error=err(e);j.first||=now();j.retry=now()+Math.min(600000,15000*2**Math.min(j.attempts++,6));}
+  finally{j.active=false;j.phase='idle';}
  }
  async function action(loc,folder,s,ctx,b,env){
   const scope=loc.scope,j=jobs.get(scope);
+  if(b.op==='cloudControl'){
+   ok(j&&j.id===s.id&&ctx.db.cloud,'请先启用本仓库云备份');
+   ok(['pause','resume','speed'].includes(b.command));
+   if(b.command==='speed'){
+    ok(Object.hasOwn(lanes,b.speed));ctx.db.cloud.speed=b.speed;
+   }else ctx.db.cloud.hold=b.command==='pause';
+   await ctx.commit();
+   Object.assign(j.cfg,ctx.db.cloud);
+   if(b.command==='resume'){
+    j.retry=j.pause=0;j.force=true;j.first||=now();
+    if(!j.active)void run(j);
+   }
+   return status(scope);
+  }
   if(b.op==='cloudSettings'){
    ok(!j?.active,'请等上传结束');
    const a=await drive.saved(loc);
@@ -191,7 +273,8 @@ export function cloudAPI(deps){
     ok(a?.account,'请先授权');
     ok(['instant','smart','interval','manual'].includes(b.mode)&&['trash','keep','confirm'].includes(b.policy));
     ok([1,5,15,30,60].includes(b.minutes)&&Number.isInteger(b.days)&&b.days>=1&&b.days<=3650);
-    ctx.db.cloud={account:a.account,mode:b.mode,policy:b.policy,minutes:b.minutes,days:b.days,env};
+    ok(b.speed===undefined||Object.hasOwn(lanes,b.speed));
+    ctx.db.cloud={speed:b.speed||speedOf(j?.cfg||{}),hold:!!j?.cfg.hold,account:a.account,mode:b.mode,policy:b.policy,minutes:b.minutes,days:b.days,env};
    }else delete ctx.db.cloud;
    await ctx.commit();await arm(loc,folder,s,ctx.db,ctx.dir,env);
    return status(scope);
@@ -204,6 +287,7 @@ export function cloudAPI(deps){
    return {items:j.allowed};
   }
   if(b.op==='cloudPush'){
+   ok(!j?.cfg.hold,'云端上传已暂停，请先继续上传');
    ok(j&&!j.active,'请先启用云备份或等待现有任务完成');
    const confirmed=b.confirm===true&&j.allowed?.length&&JSON.stringify(j.allowed)===JSON.stringify(b.items)?j.allowed:false;
    j.allowed=null;j.pause=0;void run(j,confirmed);return status(scope);
@@ -222,10 +306,20 @@ export function cloudAPI(deps){
   }
   ok(b.op==='cloudRecover');
   const item=m.items.find(i=>i.id===b.entry);ok(item&&item.parts.length<=385&&item.size<=96*1024**2);
-  const chunks=[];
+  const chunks=[];let cachedId,cached;
   for(const p of item.parts){
    const ref=m.refs[p];ok(hex.test(p)&&validId(ref.id));
-   const raw=await d.get(ref.id,266240);ok(digest(raw)===ref.sha,'云端数据校验失败');
+   let raw;
+   if(ref.pack){
+    const {pack,offset,length}=ref;
+    ok(hex.test(pack)&&Number.isSafeInteger(offset)&&offset>=0&&Number.isSafeInteger(length)&&length>0&&length<=266240);
+    if(cachedId!==ref.id){
+     cached=await d.get(ref.id,packMax);cachedId=ref.id;
+     ok(digest(cached)===pack,'云端合包校验失败');
+    }
+    ok(offset+length<=cached.length);raw=cached.subarray(offset,offset+length);
+   }else raw=await d.get(ref.id,266240);
+   ok(digest(raw)===ref.sha,'云端数据校验失败');
    chunks.push(await ctx.unpack(p,raw));
   }
   return ctx.recover(item,Buffer.concat(chunks));
