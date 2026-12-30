@@ -152,30 +152,104 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   return [src,item];
  }
  const mac=(lib,raw)=>createHmac('sha256',lib.key).update(raw).digest('hex');
+ // Keep a small read cache so adjacent files in a pack share a single GET.
+ const cache75=new Map(),limit=1024*1024;
  async function* read(lib,file,cache){
   let total=0;
   for(const part of file.parts){
    let raw=cache?.get(part.tag);
    if(!raw){
-    const data=await d.get(part.id,270336);
+    let data;
+    if(part.pack){
+     let pack=cache75.get(part.id);
+     if(!pack){
+      pack=await d.get(part.id,limit);
+      ok(digest(pack)===part.pack,'资料库合包校验失败');
+      if(cache75.size>=4)cache75.delete(cache75.keys().next().value);
+      cache75.set(part.id,pack);
+     }
+     const {offset,length}=part;
+     ok(Number.isSafeInteger(offset)&&Number.isSafeInteger(length)&&offset>=0&&length>0&&length<=270336&&offset+length<=pack.length,'合包索引异常');
+     data=pack.subarray(offset,offset+length);
+    }else data=await d.get(part.id,270336);
     raw=await unzip(decode(lib.key,data,aad(lib.uid,part.tag)),{maxOutputLength:262144});
    }
    ok(mac(lib,raw)===part.tag,'云端分块校验失败');total+=raw.length;yield raw;
   }
   ok(total===file.size,'文件长度不匹配');
  }
- async function upload(lib,input){
-  const parts=[],known=lib.known??=new Map(lib.files.map(x=>[x.name,x]));
-  for await(const raw of input){
-   const tag=mac(lib,raw),name='block-'+tag;
-   let item=known.get(name);
-   if(!item){
-    item=await d.put(lib.uid,name,encode(lib.key,await zip(raw),aad(lib.uid,tag)));
-    known.set(name,item);
-   }
-   parts.push({id:item.id,tag});
+ // Immutable packs contain individually authenticated blocks. The keyed name
+ // binds the ordered block list, boundaries and Drive checksum for crash recovery.
+ async function transfer(lib,files,stream,task){
+  const byName=new Map(lib.files.map(x=>[x.name,x])),byId=new Map(lib.files.map(x=>[x.id,x]));
+  const resume=new Map(),seen=new Map(),active=new Set(),results=[];
+  for(const x of lib.files){
+   const m=/^pack75-([a-f0-9]{64})-([a-f0-9]{64})$/.exec(x.name);
+   if(m&&x.sha256Checksum&&mac(lib,bytes([m[1],x.sha256Checksum]))===m[2])resume.set(m[1],x);
   }
-  return parts;
+  for(const f of lib.data.files)for(const p of f.parts||[]){
+   const row=byId.get(p.id);
+   if(p.pack&&row?.sha256Checksum===p.pack)seen.set(p.tag,{ref:p,complete:true});
+  }
+  const lanes=b.speed==='eco'?1:b.speed==='balanced'?3:4;
+  let batch=[],size=0,error;
+  if(task)Object.assign(task,{stage:2,done:0,total:files.reduce((n,x)=>n+x.size,0),sent:0,reused:0,uploadAt:Date.now(),pausedMs:0,lanes});
+  async function checkpoint(){
+   while(task?.pausedAt){
+    ok(Date.now()-task.pausedAt<600000,'暂停超过十分钟，已保留已上传的包，请重新发布以继续');
+    await new Promise(resolve=>setTimeout(resolve,200));
+   }
+   if(error)throw error;
+  }
+  async function send(rows){
+   const key=mac(lib,bytes(rows.map(v=>[v.ref.tag,v.ref.length])));
+   let row=resume.get(key);
+   if(!row){
+    const data=Buffer.concat(rows.map(v=>v.data)),sha=digest(data);
+    const name='pack75-'+key+'-'+mac(lib,bytes([key,sha]));
+    row=await d.put(lib.uid,name,data);
+    ok(row.sha256Checksum===sha,'上传合包校验失败');
+    if(task)task.sent+=data.length;
+   }else if(task)task.reused+=rows.reduce((n,v)=>n+v.credit,0);
+   for(const v of rows){
+    Object.assign(v.ref,{id:row.id,pack:row.sha256Checksum});
+    v.complete=true;delete v.data;
+    if(task)task.done+=v.credit;
+   }
+  }
+  async function flush(){
+   if(!batch.length)return;
+   if(active.size>=lanes)await Promise.race(active);
+   await checkpoint();
+   const rows=batch;batch=[];size=0;
+   const work=send(rows).catch(e=>{error??=e;}).finally(()=>active.delete(work));
+   active.add(work);
+  }
+  try{
+   for(const f of files){
+    const parts=[];results.push(parts);
+    for await(const raw of stream(f)){
+     await checkpoint();
+     const tag=mac(lib,raw),old=byName.get('block-'+tag);
+     let v=seen.get(tag);
+     if(!v&&old)v={complete:true,ref:{id:old.id,tag}};
+     if(v){
+      if(!v.complete)v.credit+=raw.length;
+      else if(task){task.done+=raw.length;task.reused+=raw.length;}
+     }else{
+      const data=encode(lib.key,await zip(raw,{level:3}),aad(lib.uid,tag));
+      if(size+data.length>limit||batch.length>=128)await flush();
+      v={data,credit:raw.length,ref:{tag,offset:size,length:data.length}};
+      seen.set(tag,v);batch.push(v);size+=data.length;
+     }
+     parts.push(v.ref);
+    }
+   }
+   await flush();
+  }finally{await Promise.all(active);}
+  await checkpoint();
+  if(task){ok(task.done===task.total,'上传统计异常');task.stage=3;}
+  return results;
  }
  const item=a.files.find(f=>f.rel===b.rel);
  if(cmd==='preview'){
@@ -209,13 +283,11 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   ok(!touched.some(f=>f.link),'请排除共享引用，更新请在来源库发布');
   ok(!touched.some(f=>f.hash!==prior[f.rel]&&f.hash!==local.get(f.rel))||b.replace===true,'云端有本机未接收的修改，请先增量接收或明确覆盖');
   ok(!removed.length||b.remove===true,'云端有独有文件，请核对后确认移入回收站');
-  if(ctx.task)Object.assign(ctx.task,{stage:2,done:0,total:files.reduce((n,x)=>n+x.size,0)});
-  for(const f of files){
+  const groups=await transfer(l,files,ctx.blocks,ctx.task);
+  for(const [i,f] of files.entries()){
    const prev=old.get(f.rel);
-   next.push({rel:f.rel,size:f.size,hash:f.hash,folder:prev?.folder,star:prev?.star,parts:await upload(l,ctx.blocks(f))});
-   if(ctx.task)ctx.task.done+=f.size;
+   next.push({rel:f.rel,size:f.size,hash:f.hash,folder:prev?.folder,star:prev?.star,parts:groups[i]});
   }
-  if(ctx.task)ctx.task.stage=3;
   ok(travel.fingerprint(files)===travel.fingerprint(await travel.inventory(keys,false,include)),'上传期间本机文件有变化，请重新发布');
   a.files=[...next,...a.files.filter(f=>!local.has(f.rel)).map(f=>include(f.rel)?{...f,trash:true}:f)];
   a.device={name:device.name,id:device.id};a.at=Date.now();a.rules=b.rules;delete a.request;
@@ -287,7 +359,7 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   ok(target===l||!target.data.files.some(x=>x.rel===f.rel),'目标库有同路径项目，请先核对');
   const copy={rel:f.rel,size:f.size,hash:f.hash};
   if(cmd==='share')copy.link={source:id,rel:f.rel};
-  else copy.parts=await upload(target,read(lib,f));
+  else [copy.parts]=await transfer(target,[f],()=>read(lib,f));
   await fence(lib);
   if(target===l){delete item.link;Object.assign(item,copy);}
   else{

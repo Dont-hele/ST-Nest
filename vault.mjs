@@ -270,7 +270,9 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   }
   const s=sessions.get(scope);
   requireThat(s&&s.id===b.box&&s.handle===b.handle,'仓库已锁定，请重新解锁');
-  if(op!=='cloudRelay'||b.cmd!=='status')touch(scope,s);
+  // run() suspends the idle timer for authenticated work and rearms it on exit.
+  // Do not expire and zero the session key during a long shelf upload.
+  if(op!=='cloudShelf'&&(op!=='cloudRelay'||b.cmd!=='status'))touch(scope,s);
   const folder=await directory(top,s.id),config=path.join(folder,'key.json'),conf=await readJson(config);
   check(conf?.id===s.id);
   if(op==='preferences5'){
