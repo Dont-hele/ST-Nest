@@ -1,3 +1,4 @@
+import {timeAPI} from './time.mjs';
 import {pipeline} from 'node:stream/promises';
 // NEST3. Password and recovery code independently wrap a random vault key.
 // A fresh key per archive authenticates each numbered record and the final totals.
@@ -102,7 +103,7 @@ function portable(rel){
  const parts=rel.split('/');
  return parts.length>1&&parts.length<=102&&parts.every(p=>p&&p!=='.'&&p!=='..'&&!/[\\:<>"/|?*\x00-\x1f]/.test(p)&&!/[ .]$/.test(p)&&! /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p));
 }
-async function parsePayload(fd,key,id,out,permit,progress){
+async function parsePayload(fd,key,id,out,permit,progress,select){
  const session=decode(key,await readExact(fd,60),magic+id+'archive');
  let seq=0,current,handle,sum,received=0,total=0;
  const records=[],names=new Set();
@@ -124,6 +125,7 @@ async function parsePayload(fd,key,id,out,permit,progress){
    }else if(tag===2){
     check(current&&payload.length&&received+payload.length<=current.size);
     received+=payload.length;total+=payload.length;sum.update(payload);
+    if(select)select(current,payload);
     if(handle)await writeAll(handle,payload);
     progress(total);
    }else if(tag===3){
@@ -140,18 +142,20 @@ async function parsePayload(fd,key,id,out,permit,progress){
   }
  }finally{session.fill(0);if(handle)await handle.close();}
 }
-export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName}){
+export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base}){
+ const time=timeAPI({encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat,space,exclusive,base});
  const sessions=new Map(),uploads=new Map(),progresses=new Map();
  const fail='无法解锁或校验。请检查密码、恢复码和文件完整性';
  const permit=rel=>{const parts=rel.split('/');return allowed(parts[0]==='.st-bainiaodata'?parts.slice(0,3).join('/'):parts[0])&&!blockedFile(parts.at(-1));};
  const timeout=ms=>Math.min(60,Math.max(1,Number(ms)||15))*60000;
- function drop(scope){
+ function drop(scope,idle=false){
+  time.drop(scope,idle);
   const old=sessions.get(scope);
   if(old){clearTimeout(old.timer);old.key.fill(0);sessions.delete(scope);}
  }
  function touch(scope,s){
   clearTimeout(s.timer);
-  s.timer=setTimeout(()=>drop(scope),s.ttl);s.timer.unref();
+  s.timer=setTimeout(()=>drop(scope,true),s.ttl);s.timer.unref();
  }
  async function archives(folder,trashed=false){
   const result=[];
@@ -201,7 +205,9 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    drop(scope);
    const s={id,key,name,handle:crypto.randomUUID(),ttl:timeout(b.minutes)};
    sessions.set(scope,s);touch(scope,s);
-   return {id,name,handle:s.handle,recovery,ticket,items:await archives(folder)};
+   let timeError=false;
+   try{await time.invoke(root,loc,folder,s,{op:'timeArm'});}catch{timeError=true;}
+   return {timeError,id,name,handle:s.handle,recovery,ticket,items:await archives(folder)};
   }
   const work=async(file,conf,key,skip,out)=>{
    const h=await fs.open(file,'r');
@@ -259,6 +265,14 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   touch(scope,s);
   const folder=await directory(top,s.id),config=path.join(folder,'key.json'),conf=await readJson(config);
   check(conf?.id===s.id);
+  if(typeof op==='string'&&op.startsWith('time')&&op!=='timeArm'){
+   const out=await time.invoke(root,loc,folder,s,b);
+   if(op==='timeExport'){
+    res.type('application/octet-stream');res.set('Content-Disposition','attachment; filename="nest-recovery.bin"');
+    res.end(out.data);return null;
+   }
+   return out;
+  }
   if(op==='password'){
    requireThat(passOK(b.next),'新密码至少 12 位');
    const auth=await open(conf,{password:b.password,recovery:b.recovery});
@@ -290,6 +304,19 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    await fs.rename(from,file);return {items:await archives(folder)};
   }
   requireThat(st?.isFile()&&st.nlink===1,'未找到备份');
+  if(op==='archiveChats'||op==='archiveHistory'){
+   const h=await fs.open(file,'r'),chunks=[];
+   let actual=0,summary;
+   try{
+    summary=await parsePayload(h,s.key,s.id,null,permit,n=>progresses.set(scope,{done:n}), (f,bytes)=>{
+     if(op==='archiveHistory'&&f.rel===b.rel){actual+=bytes.length;requireThat(actual<=96*1024**2,'聊天超过 96 MiB');chunks.push(bytes);}
+    });
+   }finally{await h.close();}
+   const chats=summary.files.filter(f=>/^(?:chats|group chats)\/.+\.jsonl$/.test(f.rel));
+   if(op==='archiveChats')return {chats:chats.map(({rel,size})=>({rel,size}))};
+   requireThat(chats.some(c=>c.rel===b.rel)&&actual>0,'请选择归档中的单聊或群聊');
+   return time.invoke(root,loc,folder,s,{op:'internalArchive',rel:b.rel,bytes:Buffer.concat(chunks)});
+  }
   const keep=path.join(folder,b.archive+'.keep');
   if(op==='pin'){
    if(b.pin)await fs.writeFile(keep,'',{mode:0o600,flag:'wx'});else await fs.rm(keep,{force:true});

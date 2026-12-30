@@ -8,7 +8,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.3.2';
+const version='0.1.0-alpha.4';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -243,7 +243,13 @@ async function history(loc){
  }
  return items.sort((a,b)=>b.at.localeCompare(a.at));
 }
-const cryptoVault=vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName});
+import {stopAll} from './time.mjs';
+export async function exit(){stopAll();}
+async function exclusive(fn){
+ if(busy)return false;
+ busy=true;try{await fn();return true;}finally{busy=false;}
+}
+const cryptoVault=vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base});
 let busy=false;
 const tickets=new Map();
 export async function init(router){
@@ -275,7 +281,7 @@ export async function init(router){
      const data=await scan(root);
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,version,protocol,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,version,protocol,time4:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));
