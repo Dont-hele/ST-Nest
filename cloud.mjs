@@ -309,9 +309,9 @@ export function cloudAPI(deps){
    return {device:m.device,at:m.at,env:m.env,total:found.length,items:found.slice(offset,offset+25).map(({id,at,size,rel,trash,pin})=>({id,at,size,rel,trash,pin}))};
   }
   let cachedId,cached;
-  async function download(item){
-  ok(item&&item.parts.length<=385&&item.size<=96*1024**2);
-  const chunks=[];
+  async function* download(item){
+  ok(item&&Array.isArray(item.parts)&&Number.isSafeInteger(item.size)&&item.size>=0);
+  let received=0;
   for(const p of item.parts){
    const ref=m.refs[p];ok(hex.test(p)&&validId(ref.id));
    let raw;
@@ -325,9 +325,9 @@ export function cloudAPI(deps){
     ok(offset+length<=cached.length);raw=cached.subarray(offset,offset+length);
    }else raw=await d.get(ref.id,266240);
    ok(digest(raw)===ref.sha,'云端数据校验失败');
-   chunks.push(await ctx.unpack(p,raw));
+   const bytes=await ctx.unpack(p,raw);received+=bytes.length;ok(bytes.length&&received<=item.size);yield bytes;
   }
-  return Buffer.concat(chunks);
+  ok(received===item.size);
   }
   if(['cloudBeacons','cloudPlan','cloudApply'].includes(b.op)){
    ok(loc.device.id!==m.device.id,'请选择另一台设备的航标');
@@ -335,7 +335,7 @@ export function cloudAPI(deps){
   }
   ok(b.op==='cloudRecover');
   const item=m.items.find(i=>i.id===b.entry);
-  return ctx.recover(item,await download(item));
+  ok(item);return ctx.recover(item,download(item));
  }
  return {pre,action,arm};
 }

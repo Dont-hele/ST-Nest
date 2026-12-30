@@ -146,6 +146,46 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  const size=files.size;await push();assert.equal(files.size,size);
  for(const f of files.values())if(f.raw)for(const text of [v.ticket,password,v.recovery,'original-secret','alpha.jsonl','private-name','fixture-token'])assert(!f.raw.includes(text));
  const remote=(await call('driveList')).folders[0].id;
+ if(process.env.NEST_LARGE){
+  const large='chats/sample/large.jsonl',target=Math.round(109.38*1024*1024);
+  function fill(file,letter){
+   fs.mkdirSync(path.dirname(file),{recursive:true});
+   const fd=fs.openSync(file,'w'),h=crypto.createHash('sha256');
+   // Put a multibyte character across the first block boundary.
+   const row=Buffer.from('{"mes":"'+letter.repeat(262135)+'雪"}\n');
+   let left=target;
+   while(left>=row.length+14){fs.writeSync(fd,row);h.update(row);left-=row.length;}
+   const tail=Buffer.from('{"mes":"'+letter.repeat(left-11)+'"}\n');
+   fs.writeSync(fd,tail);h.update(tail);fs.closeSync(fd);
+   assert.equal(fs.statSync(file).size,target);return h.digest('hex');
+  }
+  const hashFile=async file=>{
+   const h=crypto.createHash('sha256');for await(const b of fs.createReadStream(file))h.update(b);return h.digest('hex');
+  };
+  const first=fill(root+'/'+large,'a');
+  await call('timeCapture');
+  assert.equal((await call('timeList',{query:'large.jsonl'})).items[0].size,target);
+  const point=await call('timeBeaconCreate',{name:'large'});
+  assert.equal(point.count,3);
+  await call('cloudPush');
+  for(let n=0;n<2000&&(await call('driveStatus')).active;n++)await delay(30);
+  assert.equal((await call('driveStatus')).pending,0);
+  await call('lock');const pc=tmp+'/large-pc';fs.mkdirSync(pc);activeRoot=pc;delete auth.id;
+  auth.token=(await request('scan')).data.token;
+  auth.id=(await request('bind',{state:'new',name:'pc'})).data.id;
+  await authorize();await call('driveJoin',{remote,recovery:v.recovery});
+  auth.handle=(await call('unlock',{password})).handle;
+  const file=pc+'/'+large,second=fill(file,'b');
+  const args={remote,point:point.id,keys:['chats'],mode:'keep'};
+  const preview=await call('cloudPlan',args);
+  assert(preview.changes.some(x=>x.rel===large&&x.type==='覆盖'));
+  assert.equal(await hashFile(file),second);
+  await call('cloudApply',{...args,token6:preview.token});
+  assert.equal(await hashFile(file),first);
+  await call('timeRollback');assert.equal(await hashFile(file),second);
+  await nest.exit();global.fetch=localFetch;
+  console.log('PASS 109.38 MiB, encrypted history, beacon, cloud, preview, replacement, rollback');return;
+ }
  if(process.env.NEST_SIX){
   const point=await call('timeBeaconCreate',{name:'phone'});
   assert.equal(point.count,2);

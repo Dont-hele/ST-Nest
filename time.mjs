@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { gzip, gunzip } from 'node:zlib';
 const zip=promisify(gzip), unzip=promisify(gunzip);
-const uid=crypto.randomUUID, MiB=1048576, max=96*MiB, block=256*1024;
+const uid=crypto.randomUUID, MiB=1048576, block=256*1024;
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 const json=x=>Buffer.from(JSON.stringify(x));
 const defaults=['chats','group chats'];
@@ -139,35 +139,112 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
   }
   const object=id=>{ok(/^[0-9a-f]{64}$/.test(id));return path.join(dir,id+'.obj');};
   const unpack=async(id,raw)=>unzip(reveal(raw,id),{maxOutputLength:block});
-  async function material(item){
-   const buffers=[];
-   for(const id of item.parts)buffers.push(await unpack(id,await read(object(id),block+4096)));
-   const bytes=Buffer.concat(buffers);ok(sha(bytes)===item.hash,'内容校验失败');return bytes;
-  }
-  async function add(rel,bytes,reason,privateCopy=false){
-   ok(permit(rel)&&bytes.length<=max);
-   const hash=sha(bytes);
-   const previous=db.items.findLast(i=>!i.favorite&&!i.fromDrive&&i.rel===rel);
-   if(reason!=='云端找回'&&previous?.hash===hash&&reason!=='恢复前'&&reason!=='珍藏'){
-    for(const id of previous.parts)await unpack(id,await read(object(id),block+4096));
-    return previous;
+  async function* blocks(item){
+   const sum=crypto.createHash('sha256');let size=0;
+   for(const id of item.parts){
+    const b=await unpack(id,await read(object(id),block+4096));
+    sum.update(b);size+=b.length;yield b;
    }
-   await space(dir,bytes.length+MiB);
-   const parts=[];
-   for(let at=0;at<bytes.length;at+=block){
-    const b=bytes.subarray(at,at+block);
-    const id=crypto.createHmac('sha256',master).update(b).digest('hex');
-    const file=object(id);
-    if(!await stat(file)){
-     const temp=path.join(dir,'.'+uid());
+   ok(size===item.size&&sum.digest('hex')===item.hash,'内容校验失败 · '+item.rel);
+  }
+  async function material(item){
+   const buffers=[];for await(const b of blocks(item))buffers.push(b);
+   return Buffer.concat(buffers);
+  }
+  async function storeBlock(b){
+   const id=crypto.createHmac('sha256',master).update(b).digest('hex');
+   const file=object(id);
+   if(!await stat(file)){
+    await space(dir,b.length+4096);
+    const temp=path.join(dir,'.'+uid());
+    try{
      await fs.writeFile(temp,seal(await zip(b,{level:3}),id),{flag:'wx',mode:0o600});
      await fs.rename(temp,file);
-    }
-    ok((await unpack(id,await read(file,block+4096))).equals(b),'备份块校验失败');
-    parts.push(id);
+    }finally{await fs.rm(temp,{force:true});}
    }
-   const item={rel,at:stamp(),id:uid(),hash,parts,size:bytes.length,reason};
-   if(!privateCopy)db.items.push(item);return item;
+   ok((await unpack(id,await read(file,block+4096))).equals(b),'备份块校验失败');
+   return id;
+  }
+  // Block storage is shared by history, archive extraction, beacons and rollback.
+  // Validate JSONL incrementally. A UTF-8 sequence may straddle two blocks.
+  function sink(rel,reason,checkChat=true,visitRow){
+   ok(permit(rel));
+   const sum=crypto.createHash('sha256'),parts=[],chat=checkChat&&defaults.includes(kind(rel));
+   let size=0,tail=[],lines=0,gap=false;
+   function line(bytes){
+    const text=bytes.toString('utf8').trim();
+    if(!text){gap=!!lines;return;}
+    let value;
+    try{value=JSON.parse(text);}catch{}
+    if(gap||!value||typeof value!=='object'||Array.isArray(value)){
+     const e=Error('聊天格式异常 · '+rel);e.badChat=true;throw e;
+    }
+    lines++;visitRow?.(value);
+   }
+   return {
+    async push(b){
+     ok(b.length>0&&b.length<=block);
+     sum.update(b);size+=b.length;
+     if(chat){
+      let at=0,end;
+      while((end=b.indexOf(10,at))!==-1){
+       const segment=b.subarray(at,end);
+       line(tail.length?Buffer.concat([...tail,segment]):segment);
+       tail=[];at=end+1;
+      }
+      if(at<b.length)tail.push(b.subarray(at));
+     }
+     if(reason)parts.push(await storeBlock(b));
+    },
+    finish(){
+     if(chat){
+      if(tail.length)line(Buffer.concat(tail));
+      if(!lines){const e=Error('空聊天');e.badChat=true;throw e;}
+     }
+     return {rel,hash:sum.digest('hex'),size,...(reason?{id:uid(),at:stamp(),parts,reason}:{})};
+    }
+   };
+  }
+  async function ingest(rel,reason,source,expected,checkChat=true,onBytes){
+   const s=sink(rel,reason,checkChat);
+   try{
+    for await(const b of source){await s.push(b);onBytes?.(b.length);}
+    const i=s.finish();
+    ok(!expected||i.hash===expected.hash&&i.size===expected.size,'校验失败 · '+rel);
+    return i;
+   }catch(e){if(e.badChat)ok(false,'聊天格式异常 · '+rel);throw e;}
+  }
+  async function fromDisk(rel,reason,onBytes,checkChat=true,visitRow){
+   ok(permit(rel));
+   if(Object.hasOwn(fields,rel)){
+    const b=await current(rel);if(!b)return null;
+    onBytes?.(b.length);
+    return reason?add(rel,b,reason,true):{rel,hash:sha(b),size:b.length};
+   }
+   let file;
+   try{file=await checked(root,rel);}catch(e){if(e.code==='ENOENT')return null;throw e;}
+   const before=await fs.lstat(file);
+   const progress=task&&before.size>=8388608&&['比较航标','创建航标'].includes(task.source);
+   if(progress){task.stage=2;task.total=before.size;task.done=0;}
+   const input=sync.createReadStream(file,{highWaterMark:block});
+   try{
+    const s=sink(rel,reason,checkChat,visitRow);
+    for await(const b of input){await s.push(b);onBytes?.(b.length);if(progress)task.done+=b.length;}
+    const i=s.finish();
+    ok(i.size===before.size&&mark(before)===mark(await fs.lstat(await checked(root,rel))),'读取期间文件变动 · '+rel);
+    return i;
+   }finally{input.destroy();}
+  }
+  function publish(item,privateCopy=false){
+   if(privateCopy)return item;
+   const previous=db.items.findLast(i=>!i.favorite&&!i.fromDrive&&i.rel===item.rel);
+   if(previous?.hash===item.hash&&!['云端找回','恢复前','珍藏'].includes(item.reason))return previous;
+   db.items.push(item);return item;
+  }
+  async function add(rel,bytes,reason,privateCopy=false){
+   const s=sink(rel,reason,false);
+   for(let at=0;at<bytes.length;at+=block)await s.push(bytes.subarray(at,at+block));
+   return publish(s.finish(),privateCopy);
   }
   async function current(rel){
    ok(permit(rel));
@@ -175,7 +252,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    let file;
    try{file=await checked(root,virtual?'settings.json':rel);}
    catch(e){if(e.code==='ENOENT')return null;throw e;}
-   const st=await fs.lstat(file);ok(st.size<=max,'单文件超过 96 MiB');
+   const st=await fs.lstat(file);
    const raw=await fs.readFile(file);
    ok(mark(st)===mark(await fs.lstat(file)),'读取期间文件已变动，请重试');
    if(!virtual)return raw;
@@ -227,7 +304,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     const virtual=Object.hasOwn(fields,rel);
     const file=await checked(root,virtual?'settings.json':rel);
     const st=await fs.lstat(file),sig=mark(st),prev=db.seen[rel];
-    if(st.size>max){skipped++;return;}
+
     if(task){task.total+=st.size;task.count++;}
     pending.push({rel,st,sig,prev});
    };
@@ -235,11 +312,11 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     let item;
     if(!manual&&(!only||!only.has(rel))&&prev?.sig===sig&&!prev.deleted&&known.has(prev.id))item=prev;
     else{
-     const bytes=await current(rel);if(!bytes){skipped++;return;}
-     if(defaults.includes(kind(rel))){
-      try{parseChat(bytes);}catch{skipped++;return;}
-     }
-     item=await add(rel,bytes,manual?'手动':prev?.deleted?'重新出现':checkpoint?'自动备份':'洄游');
+     const start=task?.done||0;
+     const entry=await fromDisk(rel,manual?'手动':prev?.deleted?'重新出现':checkpoint?'自动备份':'洄游',n=>{if(task)task.done+=n;});
+     if(task)task.done=start;
+     if(!entry){skipped++;return;}
+     item=publish(entry);
      db.seen[rel]={sig,id:item.id};
     }
     if(checkpoint&&o.backup.includes(kind(rel)))round.push(item.id);
@@ -254,9 +331,10 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    if(task)task.stage=2;
    for(const file of pending){
+    const priorDone=task?.done||0;
     try{await processFile(file);}
-    catch(e){if(e.code!=='ENOENT')throw e;skipped++;}
-    if(task){task.files++;task.done+=file.st.size;}
+    catch(e){if(!e.badChat&&e.code!=='ENOENT')throw e;skipped++;}
+    if(task){task.files++;task.done=priorDone+file.st.size;}
    }
    if(task)task.stage=3;
    if(!skipped)for(const [rel,rec] of Object.entries(db.seen)){
@@ -285,31 +363,51 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
   const signature=b=>b===null?'missing':sha(b);
   const limit=x=>String(x??'').slice(0,32000);
   async function preview(item,b){
-   const data=await material(item),now=await current(item.rel);
-   const result={rel:item.rel,expected:signature(now),same:item.hash===signature(now),size:item.size,nowSize:now?.length};
-   if(defaults.includes(kind(item.rel))){
-    const rows=chatLines(parseChat(data));let cur=[];
-    if(now)try{cur=chatLines(parseChat(now));}catch{result.invalid=true;}
-    let i=Number.isSafeInteger(b.line)?b.line:Math.max(0,rows.length-1);
-    if(b.query){
-     const q=String(b.query).slice(0,200);
-     i=rows.findLastIndex(v=>v.mes.includes(q)||v.swipes?.some?.(s=>String(s).includes(q)));
-     if(i>=0&&!rows[i].mes.includes(q))b.swipe=rows[i].swipes.findIndex(s=>String(s).includes(q));
-     ok(i>=0,'这一版没有匹配的消息');
+   const rel=item.rel;
+   if(!defaults.includes(kind(rel))){
+    const now=await current(rel),data=await material(item);
+    const result={rel,expected:signature(now),same:item.hash===signature(now),size:item.size,nowSize:now?.length};
+    if(/\.json$|^@|\.(txt|css|md)$/i.test(rel)){
+     result.old=limit(data);result.live=limit(now);result.truncated=data.length>32000||now?.length>32000;
     }
-    const diff=[];
-    for(let j=0;j<Math.max(rows.length,cur.length);j++)if(JSON.stringify(rows[j])!==JSON.stringify(cur[j]))diff.push(j+1);
-    const m=rows[i];ok(m||!rows.length,'请选择有效楼层');
-    const swipes=Array.isArray(m?.swipes)?m.swipes:[];
-    const text=b.swipe==null?m?.mes:swipes[b.swipe];
-    ok(b.swipe==null||typeof text==='string');
-    Object.assign(result,{chat:true,swipe:b.swipe,line:i,count:rows.length,current:cur.length,changed:diff.length,diff:diff.slice(0,60),swipes:swipes.length,
-     old:limit(text),live:limit(cur[i]?.mes),author:limit(m?.name),canEdit:!!m&&!!cur[i]&&m.name===cur[i].name&&m.is_user===cur[i].is_user,
-     truncated:text?.length>32000||cur[i]?.mes?.length>32000});
-   }else if(/\.json$|^@|\.(txt|css|md)$/i.test(item.rel)){
-    result.old=limit(data);result.live=limit(now);result.truncated=data.length>32000||now?.length>32000;
+    return result;
    }
-   return result;
+   // Keep one selected message and per-floor fingerprints, not both chats.
+   const rows=[],cur=[],diff=[],query=String(b.query||'').slice(0,200);
+   let i=Number.isSafeInteger(b.line)?b.line:null,m,live,invalid=false;
+   const history=sink(rel,null,true,v=>{
+    if(typeof v.mes!=='string')return;
+    const index=rows.push(sha(JSON.stringify(v)))-1;
+    if(query){
+     const match=v.mes.includes(query),alt=Array.isArray(v.swipes)?v.swipes.findIndex(x=>String(x).includes(query)):-1;
+     if(!match&&alt<0)return;
+     b.swipe=match?undefined:alt;
+    }else if(Number.isSafeInteger(b.line)&&b.line!==index)return;
+    m=v;i=index;
+   });
+   for await(const bytes of blocks(item))await history.push(bytes);
+   history.finish();
+   ok(!query||m,'这一版没有匹配的消息');
+   ok(m||!rows.length,'请选择有效楼层');i??=0;
+   let now;
+   try{
+    now=await fromDisk(rel,null,null,true,v=>{
+     if(typeof v.mes!=='string')return;
+     if(cur.length===i)live=v;
+     cur.push(sha(JSON.stringify(v)));
+    });
+   }catch(e){
+    if(!e.badChat)throw e;
+    invalid=true;cur.length=0;live=null;now=await fromDisk(rel,null,null,false);
+   }
+   for(let j=0;j<Math.max(rows.length,cur.length);j++)if(rows[j]!==cur[j])diff.push(j+1);
+   const swipes=Array.isArray(m?.swipes)?m.swipes:[];
+   const text=b.swipe==null?m?.mes:swipes[b.swipe];
+   ok(b.swipe==null||typeof text==='string');
+   return {rel,invalid,expected:now?.hash||'missing',same:item.hash===now?.hash,size:item.size,nowSize:now?.size,
+    chat:true,swipe:b.swipe,line:i,count:rows.length,current:cur.length,changed:diff.length,diff:diff.slice(0,60),swipes:swipes.length,
+    old:limit(text),live:limit(live?.mes),author:limit(m?.name),canEdit:!!m&&!!live&&m.name===live.name&&m.is_user===live.is_user,
+    truncated:text?.length>32000||live?.mes?.length>32000};
   }
   async function recover(item,b){
    const rel=item.rel,chat=defaults.includes(kind(rel)),branch=b.mode==='branch';
@@ -402,12 +500,15 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     await atomic(pointer,{path:seal(Buffer.from(input),'location').toString('base64')});
    }catch(e){await fs.rm(dest,{recursive:true,force:true});throw e;}
   }
-  const travel=migration({root,db,ok,valid,kind,permit,fields,current,add,material,save,prepare,parseChat,env:()=>env(root),task,space});
+  const travel=migration({root,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env:()=>env(root),task,space});
   async function action(b,job){
    if(b.op.startsWith('timeBeacon')||b.op==='timeRollback')return travel.local(b);
    if(b.op==='internalArchive'){
-    parseChat(b.bytes);await prepare();
-    const item=await add(b.rel,b.bytes,'加密包提取');item.pin=true;
+    await prepare();
+    const target=sink(b.rel,'加密包提取');
+    const meta=await b.extract(chunk=>target.push(chunk));
+    const entry=target.finish();ok(entry.size===meta.size&&entry.hash===meta.sha);
+    const item=publish(entry);item.pin=true;
     await save();return {id:item.id};
    }
    if(b.op==='timeArm')return {};
@@ -456,16 +557,14 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    return {cloudConfigured:!!db.cloud,running:job?.id===s.id,opts:db.opts,dir,custom,last:db.last,checked:db.checked,count:db.items.length,added:db.added,skipped:db.skipped,over:db.over,bytes:db.bytes,issue:job?.issue||job?.watchIssue};
   }
   return {db,dir,unpack,travel,commit:async()=>{await prepare();await save();},
-   recover:async(i,bytes)=>{
-    ok(permit(i.rel)&&bytes.length===i.size&&sha(bytes)===i.hash,'云端内容校验失败');
-    if(defaults.includes(kind(i.rel))&&!i.favorite)parseChat(bytes);
-    await prepare();const v=await add(i.rel,bytes,'云端找回');
+   recover:async(i,source)=>{
+    await prepare();const v=publish(await ingest(i.rel,'云端找回',source,i,!i.favorite));
     v.pin=true;v.fromDrive=true;v.favorite=!!i.favorite;await save();return {id:v.id};
    },action,capture,dispose:()=>master.fill(0)};
  }
  async function invoke(root,loc,folder,s,b){
   const scope=loc.scope;
-  const source={timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
+  const source={cloudPlan:'比较航标',timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
   const task=source?start(scope,source,b.op==='timeRestore'?4:1):null;
   let ctx;
   try{

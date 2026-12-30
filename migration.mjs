@@ -20,7 +20,7 @@ function compare(local,remote,ignore){
  const order=a.localeCompare(b,'en',{numeric:true});
  return {local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:a!==b||a==='未知'||!!diff.length};
 }
-export function migration({root,db,ok,valid,kind,permit,fields,current,add,material,save,prepare,parseChat,env,task,space}){
+export function migration({root,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env,task,space}){
  const opts=db.beaconOpts||{auto:true,exit:true,follow:true,keys:[],presets:[]};
  const keysOf=keys=>{
   ok(Array.isArray(keys)&&keys.length&&keys.length<=48&&keys.every(valid),'请选择有效范围');
@@ -35,11 +35,13 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
  async function inventory(keys,store=false){
   const files=[],paths=new Map();
   async function visit(rel){
-   const bytes=await current(rel);ok(bytes,'文件变化，请重试');
-   validate(rel,bytes);
-   const i={rel,hash:hash(bytes),size:bytes.length};
-   files.push(store?await add(rel,bytes,'航标',true):i);
-   if(task){task.count++;task.files++;task.total+=bytes.length;task.done+=bytes.length;}
+   let i;
+   try{i=await fromDisk(rel,store?'航标':null);}
+   catch(e){if(e.badChat)ok(false,'聊天格式异常 · '+rel);throw e;}
+   ok(i,'读取期间文件变化 · '+rel);
+   if(rel.endsWith('.json'))validate(rel,await current(rel));
+   files.push(i);
+   if(task){task.count++;task.files++;task.total+=i.size;task.done+=i.size;}
   }
   async function walk(rel){
    const dir=path.join(root,rel);
@@ -82,7 +84,14 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   await save();return brief(point);
  }
  // Recheck each destination synchronously immediately before replacing it.
- function write(rel,expected,data){
+ function hashDisk(file){
+  const h=createHash('sha256'),buffer=Buffer.allocUnsafe(262144),fd=fs.openSync(file,'r');
+  try{let n;while((n=fs.readSync(fd,buffer,0,buffer.length,null)))h.update(buffer.subarray(0,n));}
+  finally{fs.closeSync(fd);}
+  return h.digest('hex');
+ }
+ async function write(rel,expected,item){
+  let data=virtual(rel)&&item?await material(item):null;
   ok(permit(rel));
   let file=root,source;
   if(virtual(rel)){
@@ -111,28 +120,40 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
     ok(fs.lstatSync(file).isDirectory());
    }
    file=path.join(file,leaf);
-   const st=fs.lstatSync(file,{throwIfNoEntry:false});
-   ok(st?st.isFile()&&st.nlink===1&&hash(fs.readFileSync(file))===expected:!expected,'目标文件已变化');
   }
-  if(!data){fs.unlinkSync(file);return;}
+  function recheck(){
+   if(virtual(rel))return;
+   let p=root;
+   for(const part of rel.split('/').slice(0,-1)){p=path.join(p,part);ok(fs.lstatSync(p).isDirectory());}
+   const st=fs.lstatSync(file,{throwIfNoEntry:false});
+   ok(st?st.isFile()&&st.nlink===1&&hashDisk(file)===expected:!expected,'目标文件已变化 · '+rel);
+  }
+  if(!item){recheck();fs.unlinkSync(file);return;}
   const temp=path.join(path.dirname(file),'.nest-'+randomUUID());
   const fd=fs.openSync(temp,'wx',0o600);
-  try{try{fs.writeFileSync(fd,data);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.renameSync(temp,file);}
-  finally{fs.rmSync(temp,{force:true});}
+  try{
+   try{
+    if(data)fs.writeFileSync(fd,data);
+    else for await(const b of blocks(item))fs.writeFileSync(fd,b);
+    fs.fsyncSync(fd);
+   }finally{fs.closeSync(fd);}
+   ok(hashDisk(temp)===(data?hash(data):item.hash),'写入校验失败 · '+rel);
+   recheck();fs.renameSync(temp,file);
+  }finally{fs.rmSync(temp,{force:true});}
  }
  async function undo(){
   const u=db.undo;ok(u,'暂无回退点');
   for(const {rel,before,after} of u.rows){
-   const now=await current(rel),h=now&&hash(now);
+   const h=(await fromDisk(rel,null,null,false))?.hash||null;
    ok(h===(before?.hash||null)||h===(after?.hash||null),'回退时检测到新编辑，保留现场');
-   if(before)await material(before);
+   if(before)for await(const part of blocks(before))void part;
   }
   u.pending=true;await save();
   for(const {rel,before,after} of [...u.rows].reverse()){
-   const now=await current(rel),h=now&&hash(now);
+   const h=(await fromDisk(rel,null,null,false))?.hash||null;
    if(h===(before?.hash||null))continue;
    ok(h===(after?.hash||null),'回退时检测到新编辑，已暂停，请保留回退点');
-   write(rel,h,before?await material(before):null);
+   await write(rel,h,before);
   }
   db.bases=u.bases;delete db.undo;await save();return {ok:true};
  }
@@ -188,11 +209,12 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   const rows=[];
   if(task){task.stage=2;task.done=0;task.total=work.reduce((n,c)=>n+(src.get(c.rel)?.size||1),0);}
   for(const {rel} of work){
-   if(task)task.done+=src.get(rel)?.size||1;
-   const i=src.get(rel),bytes=i?await download(i):null;
-   if(i){ok(bytes.length===i.size&&hash(bytes)===i.hash);validate(rel,bytes);}
-   const old=await current(rel);ok((old?hash(old):undefined)===dst.get(rel)?.hash,'预览后文件有变动');
-   rows.push({rel,before:old?await add(rel,old,'回退',true):null,after:i?await add(rel,bytes,'暂存',true):null});
+   const i=src.get(rel);
+   const after=i?await ingest(rel,'暂存',download(i),i,true,n=>{if(task)task.done+=n;}):null;
+   if(after&&(virtual(rel)||rel.endsWith('.json')))validate(rel,await material(after));
+   const before=await fromDisk(rel,'回退');
+   ok(before?.hash===dst.get(rel)?.hash,'预览后文件有变动 · '+rel);
+   rows.push({rel,before,after});
   }
   if(task)task.stage=4;
   await space(root,rows.reduce((n,r)=>n+(r.after?.size||0),0));
@@ -201,7 +223,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    db.undo={at:Date.now(),pending:true,rows,bases:db.bases||{}};await save();
   }
   try{
-   for(const r of rows)write(r.rel,r.before?.hash,r.after?await material(r.after):null);
+   for(const r of rows)await write(r.rel,r.before?.hash,r.after);
    db.bases={...db.bases,[baseId]:Object.fromEntries([...src].map(([k,v])=>[k,v.hash]))};
    if(rows.length)db.undo.pending=false;
    await save();

@@ -126,7 +126,7 @@ async function parsePayload(fd,key,id,out,permit,progress,select){
    }else if(tag===2){
     check(current&&payload.length&&received+payload.length<=current.size);
     received+=payload.length;total+=payload.length;sum.update(payload);
-    if(select)select(current,payload);
+    if(select)await select(current,payload);
     if(handle)await writeAll(handle,payload);
     progress(total);
    }else if(tag===3){
@@ -321,17 +321,20 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   }
   requireThat(st?.isFile()&&st.nlink===1,'未找到备份');
   if(op==='archiveChats'||op==='archiveHistory'){
-   const h=await fs.open(file,'r'),chunks=[];
-   let actual=0,summary;
-   try{
-    summary=await parsePayload(h,s.key,s.id,null,permit,n=>progresses.set(scope,{done:n}), (f,bytes)=>{
-     if(op==='archiveHistory'&&f.rel===b.rel){actual+=bytes.length;requireThat(actual<=96*1024**2,'聊天超过 96 MiB');chunks.push(bytes);}
-    });
-   }finally{await h.close();}
-   const chats=summary.files.filter(f=>/^(?:chats|group chats)\/.+\.jsonl$/.test(f.rel));
-   if(op==='archiveChats')return {chats:chats.map(({rel,size})=>({rel,size}))};
-   requireThat(chats.some(c=>c.rel===b.rel)&&actual>0,'请选择归档中的单聊或群聊');
-   return time.invoke(root,loc,folder,s,{op:'internalArchive',rel:b.rel,bytes:Buffer.concat(chunks)});
+   const extract=async push=>{
+    const h=await fs.open(file,'r');
+    try{
+     const summary=await parsePayload(h,s.key,s.id,null,permit,n=>progresses.set(scope,{done:n}),
+      (f,bytes)=>push&&f.rel===b.rel?push(bytes):undefined);
+     const chats=summary.files.filter(f=>/^(?:chats|group chats)\/.+\.jsonl$/.test(f.rel));
+     if(!push)return {chats:chats.map(({rel,size})=>({rel,size}))};
+     const item=chats.find(c=>c.rel===b.rel);
+     requireThat(item?.size>0,'请选择归档中的单聊或群聊');return item;
+    }finally{await h.close();}
+   };
+   if(op==='archiveChats')return extract();
+   requireThat(portable(b.rel)&&/^(?:chats|group chats)\/.+\.jsonl$/.test(b.rel));
+   return time.invoke(root,loc,folder,s,{op:'internalArchive',rel:b.rel,extract});
   }
   const keep=path.join(folder,b.archive+'.keep');
   if(op==='pin'){
