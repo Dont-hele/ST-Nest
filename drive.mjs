@@ -134,3 +134,65 @@ export class Drive{
   throw Error('incomplete');
  }
 }
+
+// Independent transfers may overlap. Preserve input order and drain workers
+// before propagating an error, so callers can safely remove staging files.
+export const parallelism=8;
+export async function transferMap(items,fn){
+ const out=[];let cursor=0,failed;
+ async function worker(){
+  while(!failed&&cursor<items.length){
+   const i=cursor++;
+   try{out[i]=await fn(items[i],i);}catch(e){failed??={error:e};}
+  }
+ }
+ await Promise.all(Array.from({length:Math.min(parallelism,items.length)},worker));
+ if(failed)throw failed.error;
+ return out;
+}
+
+// Only the already approved files enter this window. Keep up to eight
+// distinct ciphertext objects pending. Consumers still verify in file order.
+export function readWindow(d,refs,task){
+ const pending=new Map(),recent=new Map(),iter=refs[Symbol.iterator]();
+ let ended=false,failed;
+ function start(ref){
+  const key=ref.id;
+  const job=(async()=>{
+   try{
+    const raw=await d.get(key,ref.pack?1048576:270336);
+    if(ref.pack&&digest(raw)!==ref.pack)throw Error('云端合包校验失败');
+    if(task)task.received=(task.received||0)+raw.length;
+    return {raw,pack:ref.pack};
+   }catch(e){failed??={error:e};}
+  })();
+  pending.set(key,job);
+ }
+ function fill(){
+  while(!ended&&!failed&&pending.size<parallelism){
+   const {done,value}=iter.next();
+   if(done){ended=true;break;}
+   if(!pending.has(value.id)&&!recent.has(value.id))start(value);
+  }
+ }
+ return {
+  async get(ref){
+   if(failed)throw failed.error;
+   if(!recent.has(ref.id)&&!pending.has(ref.id)){
+    // A non-adjacent duplicate may already have left the cache.
+    if(pending.size===parallelism)await Promise.race(pending.values());
+    if(failed)throw failed.error;
+    start(ref);
+   }
+   fill();
+   const data=recent.get(ref.id)||await pending.get(ref.id);
+   if(failed)throw failed.error;
+   pending.delete(ref.id);
+   if(!data||data.pack!==ref.pack||data.raw.length>(ref.pack?1048576:270336))throw Error('云端对象长度异常');
+   if(!recent.has(ref.id)&&recent.size>=parallelism)recent.delete(recent.keys().next().value);
+   recent.set(ref.id,data);fill();
+   return data.raw;
+  },
+  async close(){ended=true;await Promise.all(pending.values());recent.clear();pending.clear();}
+ };
+}

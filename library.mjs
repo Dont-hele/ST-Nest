@@ -1,7 +1,7 @@
 // Encrypted Drive collections. Both file paths and display labels stay inside the catalog.
 import {randomBytes,randomUUID,createHmac} from 'node:crypto';
 import {allocate,once} from './relay.mjs';
-import {digest} from './drive.mjs';
+import {digest,readWindow,parallelism} from './drive.mjs';
 import {promisify} from 'node:util';
 import {gzip,gunzip} from 'node:zlib';
 const zip=promisify(gzip),unzip=promisify(gunzip);
@@ -152,31 +152,28 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   return [src,item];
  }
  const mac=(lib,raw)=>createHmac('sha256',lib.key).update(raw).digest('hex');
- // Keep a small read cache so adjacent files in a pack share a single GET.
- const cache75=new Map(),limit=1024*1024;
- async function* read(lib,file,cache){
+ const limit=1024*1024;
+ let shared;
+ async function* read(lib,file,cache,window){
   let total=0;
+  const pool=window||readWindow(d,file.parts.filter(p=>!cache?.has(p.tag)),ctx.task);
+  try{
   for(const part of file.parts){
    let raw=cache?.get(part.tag);
    if(!raw){
     let data;
     if(part.pack){
-     let pack=cache75.get(part.id);
-     if(!pack){
-      pack=await d.get(part.id,limit);
-      ok(digest(pack)===part.pack,'资料库合包校验失败');
-      if(cache75.size>=4)cache75.delete(cache75.keys().next().value);
-      cache75.set(part.id,pack);
-     }
+     const pack=await pool.get(part);
      const {offset,length}=part;
      ok(Number.isSafeInteger(offset)&&Number.isSafeInteger(length)&&offset>=0&&length>0&&length<=270336&&offset+length<=pack.length,'合包索引异常');
      data=pack.subarray(offset,offset+length);
-    }else data=await d.get(part.id,270336);
+    }else data=await pool.get(part);
     raw=await unzip(decode(lib.key,data,aad(lib.uid,part.tag)),{maxOutputLength:262144});
    }
    ok(mac(lib,raw)===part.tag,'云端分块校验失败');total+=raw.length;yield raw;
   }
   ok(total===file.size,'文件长度不匹配');
+  }finally{if(!window)await pool.close();}
  }
  // Immutable packs contain individually authenticated blocks. The keyed name
  // binds the ordered block list, boundaries and Drive checksum for crash recovery.
@@ -191,7 +188,7 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
    const row=byId.get(p.id);
    if(p.pack&&row?.sha256Checksum===p.pack)seen.set(p.tag,{ref:p,complete:true});
   }
-  const lanes=b.speed==='eco'?1:b.speed==='balanced'?3:4;
+  const lanes=b.speed==='eco'?1:b.speed==='balanced'?4:parallelism;
   let batch=[],size=0,error;
   if(task)Object.assign(task,{stage:2,done:0,total:files.reduce((n,x)=>n+x.size,0),sent:0,reused:0,uploadAt:Date.now(),pausedMs:0,lanes});
   async function checkpoint(){
@@ -323,13 +320,27 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
    ok(options.automatic?db.activeShelf===id&&hash(db.shelfRules[id])===hash(b.rules):b.confirm===true,'请确认接收');
    ok(!b.mirror||!options.automatic&&b.confirm&&(!a.device||a.device.id!==device.id),'初始化必须在另一台设备上手动确认');
   }
+  download.prepare=(items,dst)=>{
+   // Drain the shared window before reading a changed local file. Those
+   // files need a private window after matching their local plaintext.
+   let group=[];
+   for(const f of items){
+    if(dst.has(f.rel)&&f.parts.length>1&&dst.get(f.rel).size<=32*1024**2){group=[];continue;}
+    group.push(f);groups.set(f.rel,group);
+   }
+  };
+  const groups=new Map();
+  download.close=async()=>{await shared?.close();shared=null;};
   async function* download(f){
+   const group=groups.get(f.rel);
+   if(!group)await download.close();
+   else if(!shared)shared=readWindow(d,(function*(){for(const item of group)yield* item.parts;})(),ctx.task);
    const [lib,source]=await resolve(a.files.find(x=>x.rel===f.rel));
    const cache=new Map();
-   const local=await ctx.fromDisk(f.rel,"校验缓存");
+   const local=group?null:await ctx.fromDisk(f.rel,"校验缓存");
    // Keep memory bounded even when a single chat spans many blocks.
    if(local&&local.size<=32*1024**2)for await(const raw of ctx.blocks(local))cache.set(mac(lib,raw),raw);
-   yield* read(lib,source,cache);
+   yield* read(lib,source,cache,shared);
   }
   const keep=Object.fromEntries(Object.entries(old).filter(([rel])=>!include(rel)));
   const result=await travel.remote(options,{device:a.device,beacons:[point]},download,null,{

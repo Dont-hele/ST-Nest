@@ -245,7 +245,7 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    if(prev){clearTimeout(prev.timer);await fs.rm(prev.file,{force:true});}
    const id=crypto.randomUUID(),file=path.join(top,'.upload-'+id);
    await fs.writeFile(file,'',{flag:'wx',mode:0o600});
-   const u={id,file,offset:0,size:b.size};
+   const u={id,file,offset:0,size:b.size,chunks:b.parallel===true?new Set():null};
    u.timer=setTimeout(()=>{uploads.delete(scope);fs.rm(file,{force:true}).catch(()=>{});},3600000);u.timer.unref();
    uploads.set(scope,u);return {id};
   }
@@ -254,7 +254,23 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    if(op==='upload'){
     requireThat(typeof b.data==='string'&&b.data.length<=4*1024*1024);
     const buf=Buffer.from(b.data,'base64');
-    check(u.offset===b.offset&&buf.length>0&&u.offset+buf.length<=u.size);
+    if(u.chunks){
+     const at=b.offset,step=524288;
+     check(b.parallel===true&&Number.isSafeInteger(at)&&at>=0&&at<u.size&&at%step===0&&
+      buf.length===Math.min(step,u.size-at)&&!u.chunks.has(at));
+     u.chunks.add(at);
+     try{
+      const fd=await fs.open(u.file,'r+');
+      try{
+       for(let n=0;n<buf.length;){
+        const {bytesWritten}=await fd.write(buf,n,buf.length-n,at+n);check(bytesWritten>0);n+=bytesWritten;
+       }
+      }finally{await fd.close();}
+      check(uploads.get(scope)===u);
+      u.offset+=buf.length;return {offset:u.offset};
+     }catch(e){u.chunks.delete(at);throw e;}
+    }
+    check(!b.parallel&&u.offset===b.offset&&buf.length>0&&u.offset+buf.length<=u.size);
     await fs.appendFile(u.file,buf);u.offset+=buf.length;return {offset:u.offset};
    }
    clearTimeout(u.timer);uploads.delete(scope);

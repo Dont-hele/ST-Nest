@@ -1,6 +1,7 @@
 import {addonHash,limitDetails} from './fingerprint.mjs';
 import {inspectGit,classify} from './feathers.mjs';
 import {status as driveState,closeCloud} from './cloud.mjs';
+import {parallelism} from './drive.mjs';
 import {vaultAPI} from './vault.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -11,7 +12,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.7.5';
+const version='0.1.0-alpha.7.6';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -307,12 +308,12 @@ async function history(loc){
 import {stopAll,signal,hint} from './time.mjs';
 export async function exit(){stopAll();closeCloud();}
 async function exclusive(fn){
- if(busy)return false;
+ if(busy||chunkWorkers)return false;
  busy=true;try{await fn();return true;}finally{busy=false;}
 }
 const cryptoVault=vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base,env:root=>envs.get(root)});
 const envs=new Map();
-let busy=false;
+let busy=false,chunkWorkers=0;
 // Called only by the local child after the old process has exited.
 export async function tail(job){
  const {root,scope,id,device,key,head}=job;
@@ -375,8 +376,9 @@ export async function init(router){
   router.post('/'+op,async(req,res)=>{
    res.set('Cache-Control','no-store');
    if(req.user?.profile?.admin!==true)return res.status(403).json({error:'仅限酒馆管理员使用'});
-   if(busy)return res.status(409).json({error:'已有任务进行中，请稍后再试'});
-   busy=true;
+   const chunk=op==='vault'&&req.body?.op==='upload'&&req.body.parallel===true;
+   if(busy||chunkWorkers>=(chunk?parallelism:1))return res.status(409).json({error:'已有任务进行中，请稍后再试'});
+   if(chunk)chunkWorkers++;else busy=true;
    try{
     const b=req.body||{},root=await fs.realpath(req.user.directories.root);
     requireThat(root!==path.parse(root).root&&root!==path.resolve(base));
@@ -386,7 +388,7 @@ export async function init(router){
      const data=await scan(root);envs.set(root,{host:data.host,addons:data.addons});
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha75:true,alpha74:true,alpha73:true,alpha72:true,alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha76:true,alpha75:true,alpha74:true,alpha73:true,alpha72:true,alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));
@@ -423,7 +425,7 @@ export async function init(router){
     requireThat(uuid(b.snapshot));
     return res.json(await verify(await directory(loc.vault,b.snapshot),b.snapshot));
    }catch(e){if(res.headersSent)return res.destroy();res.status(400).json({error:e instanceof Notice?e.message:'操作未完成，请检查文件、权限和可用空间'});}
-   finally{busy=false;}
+   finally{if(chunk)chunkWorkers--;else busy=false;}
   });
  }
 }

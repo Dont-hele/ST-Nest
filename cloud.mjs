@@ -1,7 +1,7 @@
 import {shelf} from './library.mjs';
 import {alignBatch,pack,uniqueSource,key as identity,logical} from './qiyu.mjs';
 import {relay} from './relay.mjs';
-import {driveAPI,validId,digest,shutdown} from './drive.mjs';
+import {readWindow,transferMap,parallelism,driveAPI,validId,digest,shutdown} from './drive.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -10,8 +10,8 @@ const json=x=>Buffer.from(JSON.stringify(x));
 const namePattern=/^Nest5-([a-f0-9-]{36})-([a-f0-9-]{36})$/;
 const hex=/^[a-f0-9]{64}$/;
 const packMax=1024*1024;
-const lanes={eco:1,balanced:4,fast:8};
-const speedOf=cfg=>Object.hasOwn(lanes,cfg.speed)?cfg.speed:'balanced';
+const lanes={eco:1,balanced:4,fast:parallelism};
+const speedOf=cfg=>cfg.lanes76&&Object.hasOwn(lanes,cfg.speed)?cfg.speed:'fast';
 function metrics(j){
  const rate=j.started&&j.sent?Math.round(j.sent*1000/Math.max(1,now()-j.started)):0;
  const left=Math.max(0,j.planned-j.sent-j.reusedBytes);
@@ -243,7 +243,7 @@ export function cloudAPI(deps){
      }
     }catch(e){failure||=e;}
    }
-   await Promise.all(Array.from({length:Math.min(8,packs.length)},(_,i)=>worker(i)));
+   await Promise.all(Array.from({length:Math.min(parallelism,packs.length)},(_,i)=>worker(i)));
    if(failure)throw failure;
    checkpoint();j.phase='index';
    const garbage=new Map();
@@ -306,20 +306,20 @@ export function cloudAPI(deps){
      if(b.share!==undefined){
       ok(Array.isArray(b.share)&&b.share.every(t=>items.some(a=>a.scope!=='后端'&&identity(a)===t.key&&a.code===t.code)),'所选扩展已变化，请重新扫描并核对直传范围');
      }
-     const bundles=[];
-     for(const a of items){
-      if(a.scope==='后端')continue;
+     if(b.share?.length)await fence();
+     const bundles=(await transferMap(items,async a=>{
+      if(a.scope==='后端')return;
       const key=identity(a),code=a.code;
       const previous=row.ref?.bundles?.find(t=>t.key===key&&t.code===code);
-      if(previous){bundles.push(previous);continue;}
-      if(!b.share?.some(t=>t.key===key&&t.code===code))continue;
+      if(previous)return previous;
+      if(!b.share?.some(t=>t.key===key&&t.code===code))return;
       ok(b.confirmCode===true,'请确认扩展代码直传');
-      await fence();
+
       const raw=encode(j.key,await pack(ctx,a),'qiyu/'+local.folder+'/'+key+'/'+code);
       const file=await d.put(local.folder,'bundle-'+crypto.randomUUID(),raw);
       ok(validId(file.id)&&file.sha256Checksum===digest(raw),'代码包上传校验失败');
-      bundles.push({key,code,id:file.id});
-     }
+      return {key,code,id:file.id};
+     })).filter(Boolean);
      const before=db.bases?.[basis]||{};
      if(cmd==='publish'&&proof&&current.signature===row.ref.signature&&!row.review&&JSON.stringify(bundles)===JSON.stringify(row.ref.bundles||[]))return {unchanged:true};
      const present=Object.fromEntries(current.files.map(x=>[x.rel,x.hash]));
@@ -381,7 +381,7 @@ export function cloudAPI(deps){
    ok(j&&j.id===s.id&&ctx.db.cloud,'请先启用本仓库云备份');
    ok(['pause','resume','speed'].includes(b.command));
    if(b.command==='speed'){
-    ok(Object.hasOwn(lanes,b.speed));ctx.db.cloud.speed=b.speed;
+    ok(Object.hasOwn(lanes,b.speed));ctx.db.cloud.speed=b.speed;ctx.db.cloud.lanes76=true;
    }else ctx.db.cloud.hold=b.command==='pause';
    await ctx.commit();
    Object.assign(j.cfg,ctx.db.cloud);
@@ -399,7 +399,7 @@ export function cloudAPI(deps){
     ok(['instant','smart','interval','manual'].includes(b.mode)&&['trash','keep','confirm'].includes(b.policy));
     ok([1,5,15,30,60].includes(b.minutes)&&Number.isInteger(b.days)&&b.days>=1&&b.days<=3650);
     ok(b.speed===undefined||Object.hasOwn(lanes,b.speed));
-    ctx.db.cloud={speed:b.speed||speedOf(j?.cfg||{}),hold:!!j?.cfg.hold,account:a.account,mode:b.mode,policy:b.policy,minutes:b.minutes,days:b.days,env};
+    ctx.db.cloud={lanes76:true,speed:b.speed||speedOf(j?.cfg||{}),hold:!!j?.cfg.hold,account:a.account,mode:b.mode,policy:b.policy,minutes:b.minutes,days:b.days,env};
    }else delete ctx.db.cloud;
    await ctx.commit();await arm(loc,folder,s,ctx.db,ctx.dir,env);
    return status(scope);
@@ -429,7 +429,15 @@ export function cloudAPI(deps){
    const found=m.items.filter(i=>!!i.trash===!!b.trash&&i.rel.toLowerCase().includes(q)).sort((a,b)=>b.at-a.at);
    return {device:m.device,at:m.at,env:m.env,total:found.length,items:found.slice(offset,offset+25).map(({id,at,size,rel,trash,pin})=>({id,at,size,rel,trash,pin}))};
   }
-  let cachedId,cached;
+  let window;
+  download.prepare=items=>{
+   window=readWindow(d,(function*(){
+    for(const item of items)for(const p of item.parts){
+     const ref=m.refs[p];ok(hex.test(p)&&validId(ref.id));yield ref;
+    }
+   })(),ctx.task);
+  };
+  download.close=()=>window?.close();
   async function* download(item){
   ok(item&&Array.isArray(item.parts)&&Number.isSafeInteger(item.size)&&item.size>=0);
   let received=0;
@@ -439,12 +447,9 @@ export function cloudAPI(deps){
    if(ref.pack){
     const {pack,offset,length}=ref;
     ok(hex.test(pack)&&Number.isSafeInteger(offset)&&offset>=0&&Number.isSafeInteger(length)&&length>0&&length<=266240);
-    if(cachedId!==ref.id){
-     cached=await d.get(ref.id,packMax);cachedId=ref.id;
-     ok(digest(cached)===pack,'云端合包校验失败');
-    }
+    const cached=await window.get(ref);
     ok(offset+length<=cached.length);raw=cached.subarray(offset,offset+length);
-   }else raw=await d.get(ref.id,266240);
+   }else {raw=await window.get(ref);ok(raw.length<=266240);}
    ok(digest(raw)===ref.sha,'云端数据校验失败');
    const bytes=await ctx.unpack(p,raw);received+=bytes.length;ok(bytes.length&&received<=item.size);yield bytes;
   }
@@ -456,7 +461,8 @@ export function cloudAPI(deps){
   }
   ok(b.op==='cloudRecover');
   const item=m.items.find(i=>i.id===b.entry);
-  ok(item);return ctx.recover(item,download(item));
+  ok(item);download.prepare([item]);
+  try{return await ctx.recover(item,download(item));}finally{await download.close();}
  }
  return {pre,action,arm};
 }

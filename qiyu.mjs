@@ -3,6 +3,7 @@ import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {gzipSync,gunzipSync} from 'node:zlib';
+import {transferMap} from './drive.mjs';
 import {addonHash} from './fingerprint.mjs';
 import {canonical,inspectGit} from './feathers.mjs';
 
@@ -130,6 +131,9 @@ export async function alignBatch(ctx,rows,read,fence,clone=cloneExact){
    const temp=path.join(home,'new-'+staged.length),old=l&&path.join(home,'old-'+staged.length);
    await fs.mkdir(temp);
    const item={x,dest,temp,old,moves:[]};staged.push(item);
+  }
+  await transferMap(staged.filter(it=>!it.x.duplicate),async({x,temp})=>{
+   const a=x.remote;
    if(x.method==='direct'){
     ensure(front(a.scope)&&x.bundle,'没有可校验的加密代码包 '+a.id);
     await unpack(temp,await read(x));
@@ -141,7 +145,7 @@ export async function alignBatch(ctx,rows,read,fence,clone=cloneExact){
    const meta=JSON.parse((await fs.readFile(path.join(temp,manifest),'utf8')).replace(/^\uFEFF/,''));
    ensure(meta&&typeof meta==='object'&&!Array.isArray(meta));
 
-  }
+  });
   await fence();
   for(const it of staged){
    const {x,dest,old,temp}=it;

@@ -75,7 +75,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   for(let i=0;i<2384;i++)write('chats/sample/'+i+'.jsonl',log('entry '+i));
   await call('timeCapture');
   const prefs={enabled:true,mode:'manual',policy:'keep',days:30,minutes:15};
-  assert.equal((await call('cloudSettings',prefs)).speed,'balanced');
+  assert.equal((await call('cloudSettings',prefs)).speed,'fast');
   const rootDir=tmp+'/.migratory-nest/'+scan.scope+'/encrypted/'+v.id;
   const objs=fs.readdirSync(rootDir,{recursive:true}).filter(f=>f.endsWith('.obj'));
   assert.equal(objs.length,2386);
@@ -281,12 +281,12 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     }finally{inflight--;}
    };
    const publishing=api('publish',args75,true);
-   for(let i=0;i<500&&peak<4;i++)await delay(10);
+   for(let i=0;i<500&&peak<8;i++)await delay(10);
    hold=false;
    await publishing;
-   assert.equal(peak,4);assert.equal(inflight,0);
+   assert.equal(peak,8);assert.equal(inflight,0);
    assert.equal((await api('open',base(stress))).revision,stress.revision);
-   const existing=count-1;assert(existing>=3);
+   const existing=count-1;assert(existing>=7);
    fail=false;hold=true;peak=count=0;
    const retry=api('publish',{...args75,speed:'eco'});
    for(let i=0;i<500&&!count;i++)await delay(10);
@@ -310,6 +310,28 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
    const before=count;
    await api('publish',{...args75,...base(published)});assert.equal(count,before);
    Drive.prototype.put=put75;
+   const get=Drive.prototype.get;
+   let gets=0,running=0,max=0;
+   Drive.prototype.get=async function(id,...args){
+    if(!packs.some(p=>p.id===id))return get(id,...args);
+    gets++;max=Math.max(max,++running);
+    try{await delay(25);return await get(id,...args);}finally{running--;}
+   };
+   await call('lock');await use(pc,pcId);
+   const receive={...base(await api("open",base(published))),rules:args75.rules,confirm:true};
+   for(const mirror of [true,false]){
+    gets=max=0;
+    const args={...receive,mirror};
+    const plan=await api('plan',args);
+    assert.equal(gets,0);
+    await api('apply',{...args,planToken:plan.token});
+    assert.equal(max,8);assert.equal(running,0);assert.equal(gets,packs.length);
+    assert(fs.readFileSync(pc+'/assets/large.png').equals(big));
+    assert.equal(read('assets/123.txt'),'small-123');
+    await call('timeRollback');
+   }
+   Drive.prototype.get=get;
+   console.log('PASS 7.6 measured 8 simultaneous PUTs, 8 simultaneous GETs for mirror and increment, exact restore and rollback');
    console.log('PASS 7.5 pause, auth, resume, encrypted read and dedup:',packs.length,'packs for 225 blocks,',existing,'reused');
    await call('lock');await nest.exit();console.log('PASS 7.4 phone -> PC mirror, scan, integrity, rollback, isolation, references and preview');return;
   }
