@@ -10,7 +10,7 @@ const write=(rel,v)=>{fs.mkdirSync(path.dirname(root+'/'+rel),{recursive:true});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  fs.mkdirSync(plugin,{recursive:true});
- for(const file of ['feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
+ for(const file of ['fingerprint.mjs','feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
  fs.writeFileSync(app+'/package.json',JSON.stringify({version:process.env.ST_TEST_VERSION||'1.19.0'}));
  const routes={};const nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
  await nest.init({post:(route,fn)=>routes[route]=fn});
@@ -187,6 +187,8 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   console.log('PASS 109.38 MiB, encrypted history, beacon, cloud, preview, replacement, rollback');return;
  }
  if(process.env.NEST_SIX){
+  write('extensions/example/manifest.json','{"version":"1"}');
+  write('extensions/example/LICENSE','first\nsecond\n');
   const point=await call('timeBeaconCreate',{name:'phone'});
   assert.equal(point.count,2);
   assert.equal((await call('driveStatus')).pending,1);
@@ -210,6 +212,16 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   const args={remote,point:point.id,keys:['chats'],mode:'keep'};
   const plan=()=>call('cloudPlan',args);
   const apply=(preview,fail=false)=>call('cloudApply',{...args,token6:preview.token},fail);
+  put('extensions/example/manifest.json','{"version":"1"}');
+  put('extensions/example/LICENSE','first\r\nsecond\r\n');
+  const identical=(await plan()).alignment;
+  assert.equal(identical.blocked,false);
+  assert.deepEqual(identical.diagnostics.find(d=>d.id==='用户/example').files,[{kind:'format',file:'LICENSE'}]);
+  put('extensions/example/LICENSE','changed\n');
+  const edited=await plan();assert(edited.alignment.blocked);await apply(edited,true);
+  assert.equal(edited.alignment.diagnostics.find(d=>d.id==='用户/example').counts.content,1);
+  assert(!JSON.stringify(edited.alignment).includes('"entries":'));
+  put('extensions/example/LICENSE','first\r\nsecond\r\n');
   const stale=await plan();put(chat,log('new'));await apply(stale,true);
   fs.writeFileSync(app+'/package.json','{"version":"1.20.1"}');
   const mismatch=await plan();assert(mismatch.alignment.blocked&&!mismatch.alignment.eligible);await apply(mismatch,true);

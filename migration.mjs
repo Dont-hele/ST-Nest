@@ -1,3 +1,4 @@
+import {details} from './fingerprint.mjs';
 import {canonical} from './feathers.mjs';
 // A beacon is an authenticated live inventory, independent of history retention.
 import fs from 'node:fs';
@@ -10,7 +11,13 @@ const brief=({files,env,...v})=>({...v,count:files.length,bytes:files.reduce((n,
 export const reserved=db=>[...(db.beacons||[]).flatMap(x=>x.files),...(db.undo?.rows||[]).flatMap(x=>[x.before,x.after].filter(Boolean))];
 export function compare(local,remote,ignore,policy='keep',choices={}){
  if(!['keep','match','ask'].includes(policy))throw Error('无效的来源策略');
- const sources=[];
+ const sources=[],diagnostics=[];
+ const legacy=local.host.fingerprintVersion!==remote.host.fingerprintVersion;
+ const briefAddon=addon=>{
+  if(!addon)return;
+  const {entries,...item}=addon;
+  return item;
+ };
  const key=i=>i.scope+'/'+i.id;
  const map=e=>new Map(e.addons.map(i=>[key(i),i]));
  const l=map(local),r=map(remote),diff=[];
@@ -22,15 +29,17 @@ export function compare(local,remote,ignore,policy='keep',choices={}){
   const choice=policy==='ask'?choices?.[id]:policy;
   const action=different&&['keep','match'].includes(choice)?choice:different?'ask':'keep';
   if(different)sources.push({id,left,right,action});
+  const info=legacy?null:details(a,b);
+  if(info&&(info.partial||info.files.length))diagnostics.push({id,...info});
   const same=a&&b&&a.version===b.version&&a.code&&a.code===b.code;
   if(!same||action!=='keep'){
    const direct=!!b&&(!right||!b.revision||b.state!=='clean'||!!a&&(a.state!=='clean'||!left));
-   diff.push({id,local:a,remote:b,action,direct});
+   diff.push({id,local:briefAddon(a),remote:briefAddon(b),action,direct});
   }
  }
  const a=local.host.version,b=remote.host.version;
  const order=a.localeCompare(b,'en',{numeric:true});
- return {policy,sources,local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:a!==b||a==='未知'||!!diff.length};
+ return {policy,sources,legacy,diagnostics,local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:legacy||a!==b||a==='未知'||!!diff.length};
 }
 export function migration({root,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env,task,space}){
  const opts=db.beaconOpts||{auto:true,exit:true,follow:true,keys:[],presets:[]};
