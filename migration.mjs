@@ -1,3 +1,4 @@
+import {locationOf,extras} from './library.mjs';
 import {key as identity,selected,uniqueSource} from './qiyu.mjs';
 import {putScript,scriptRows} from './relay.mjs';
 import {details} from './fingerprint.mjs';
@@ -51,7 +52,7 @@ export function compare(local,remote,ignore,policy='keep',choices={},relayMode=f
  const branchConflict=hostBranches.every(Boolean)&&hostBranches[0]!==hostBranches[1];
  return {hostBranches,branchConflict,policy,sources,legacy,diagnostics,local:a,remote:b,commit:remote.host.git?.commit,diff,patches:local.host.git?.changes||[],eligible:order<=0&&/^\d+\.\d+\.\d+$/.test(b),blocked:branchConflict||legacy||a!==b||a==='未知'||!!diff.length};
 }
-export function migration({root,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env,task,space}){
+export function migration({root,base:app,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env,task,space}){
  const opts=db.beaconOpts||{auto:true,exit:true,follow:true,keys:[],presets:[]};
  const keysOf=keys=>{
   ok(Array.isArray(keys)&&keys.length&&keys.length<=2048&&keys.every(valid),'请选择有效范围');
@@ -63,9 +64,10 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   if(['chats','group chats'].includes(kind(rel)))parseChat(data);
   if(virtual(rel)||rel.endsWith('.json'))JSON.parse(data);
  }
- async function inventory(keys,store=false){
+ async function inventory(keys,store=false,include=()=>true){
   const files=[],paths=new Map();
   async function visit(rel){
+   if(!include(rel))return;
    let i;
    try{i=await fromDisk(rel,store?'航标':null);}
    catch(e){if(e.badChat)ok(false,'聊天格式异常 · '+rel);throw e;}
@@ -86,6 +88,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    }
   }
   for(const k of keys){
+   if(extras.includes(k)){await scanExtra(k,visit);continue;}
    if(virtual(k)){await visit(k);continue;}
    let p=root,missing=false;
    for(const seg of k.split('/')){
@@ -97,6 +100,23 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   files.sort((a,b)=>a.rel<b.rel?-1:1);
   for(const f of files){ok(!paths.has(fold(f.rel)),'存在同名文件');paths.set(fold(f.rel),f.rel);}
   return files;
+ }
+ async function scanExtra(k,visit){
+  const [dir]=locationOf(root,app,k+'/');
+  async function walkExtra(at,level){
+   if(level>32)return;
+   for(const e of await fs.promises.readdir(path.join(dir,at),{withFileTypes:true})){
+    if(e.name.startsWith('.')||e.isSymbolicLink())continue;
+    const name=at?at+'/'+e.name:e.name;
+    if(e.isDirectory()){
+     if(!level&&(k==='~root'?!/^(fonts|assets|custom|public|resources)$/i.test(name):valid(name)||/^(extensions|backups|cache|thumbnails|vectors|baibaoku|node_modules|storage)$/i.test(name)))continue;
+     if(at==='public'&&!['fonts','custom','user','resources'].includes(e.name))continue;
+     if(/^(node_modules|extensions|plugins|cache|backups|scripts|data)$/i.test(e.name))continue;
+     await walkExtra(name,level+1);
+    }else if(e.isFile()&&permit(k+'/'+name))await visit(k+'/'+name);
+   }
+  }
+  await walkExtra('',0);
  }
  const fingerprint=files=>digest(files.map(i=>[i.rel,i.hash]));
  async function record(name='',trigger='manual',override){
@@ -126,7 +146,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
  async function write(rel,expected,item,scripts){
   let data=virtual(rel)&&item?await material(item):null;
   ok(permit(rel));
-  let file=root,source;
+  const [target,relative]=locationOf(root,app,rel);let file=target,source;
   if(virtual(rel)){
    ok(item,'虚拟设置不能直接删除');
    file=path.join(root,'settings.json');
@@ -162,7 +182,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    ok(hash(JSON.stringify(prev))===expected,'设置已变化');}
    data=Buffer.from(JSON.stringify(source,null,4));
   }else{
-   const parts=rel.split('/'),leaf=parts.pop();
+   const parts=relative.split('/'),leaf=parts.pop();
    for(const part of parts){
     file=path.join(file,part);
     if(!fs.existsSync(file))fs.mkdirSync(file,{mode:0o700});
@@ -172,8 +192,8 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   }
   function recheck(){
    if(virtual(rel))return;
-   let p=root;
-   for(const part of rel.split('/').slice(0,-1)){p=path.join(p,part);ok(fs.lstatSync(p).isDirectory());}
+   let p=target;
+   for(const part of relative.split('/').slice(0,-1)){p=path.join(p,part);ok(fs.lstatSync(p).isDirectory());}
    const st=fs.lstatSync(file,{throwIfNoEntry:false});
    ok(st?st.isFile()&&st.nlink===1&&hashDisk(file)===expected:!expected,'目标文件已变化 · '+rel);
   }
@@ -217,7 +237,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   if(db.relay7?.applied){
    delete db.relay7.applied;delete db.relay7.pending;db.relay7.recheck=true;
   }
-  db.bases=u.bases;delete db.undo;await save();return {ok:true};
+  db.bases=u.bases;delete db.activeShelf;delete db.undo;await save();return {ok:true};
  }
  async function local(b){
   if(b.op==='timeRollback')return undo();
@@ -234,11 +254,11 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   if(b.op==='timeBeaconCreate')return record(String(b.name||'').trim().slice(0,48));
   return {opts,keys:db.opts.auto?db.opts.backup:db.opts.keys,points:(db.beacons||[]).filter(p=>!p.relay).map(brief),undo:db.undo&&{at:db.undo.at,count:db.undo.rows.length,pending:db.undo.pending}};
  }
- async function remote(b,m,download,gate){
+ async function remote(b,m,download,gate,library){
   const points=(m.beacons||[]).filter(p=>gate?!!p.relay:!p.relay);
   if(b.op==='cloudBeacons')return {device:m.device,points:points.map(brief)};
   const p=points.find(x=>x.id===b.point);ok(p,'航标已更新，请重新选择');
-  const keys=keysOf(b.keys);ok(keys.every(k=>p.keys.includes(k)));
+  const keys=library?b.keys:keysOf(b.keys);ok(keys.every(k=>p.keys.includes(k)));
   ok(Array.isArray(b.ignore||[])&&(b.ignore||[]).every(i=>typeof i==='string'));
   const here=env();
   let excluded=b.ignore||[],left=here,right=p.env;
@@ -249,7 +269,7 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    right={...p.env,addons:uniqueSource(p.env,ids)};
    excluded=[];
   }
-  const alignment=compare(left,right,excluded,b.policy,b.automatic?{}:b.choices,!!gate);
+  const alignment=library?{blocked:false}:compare(left,right,excluded,b.policy,b.automatic?{}:b.choices,!!gate);
   if(gate)for(const x of alignment.diff){
    const a=x.remote;
    x.bundle=gate.bundles?.find(f=>f.key===identity(a)&&f.code===a.code);
@@ -264,9 +284,9 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   }
   // Older senders could encode an unavailable script as JSON null.
   const skipped=gate?keys.filter(k=>k.startsWith('@script:')&&(!src.has(k)||src.get(k).hash===hash('null'))):[];
-  const live=await inventory(keys),dst=new Map(live.map(i=>[i.rel,i]));
+  const live=await inventory(keys,false,library?.include),dst=new Map(live.map(i=>[i.rel,i]));
   for(const i of live)ok(!names.has(fold(i.rel))||names.get(fold(i.rel))===i.rel,'跨平台文件名冲突');
-  const baseId=gate?.basis||digest([m.device.id,keys]),base=db.bases?.[baseId],changes=[];
+  const baseId=library?.basis||gate?.basis||digest([m.device.id,keys]),base=db.bases?.[baseId],changes=[];
   ok(['keep','mirror','increment'].includes(b.mode));
   for(const rel of new Set([...src.keys(),...dst.keys()])){
    if(skipped.includes(rel))continue;
@@ -280,17 +300,17 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
    }
    changes.push({rel,type});
   }
-  const token=digest([gate?.head,p.signature,baseId,b.mode,alignment,fingerprint(live),changes,db.undo?.at]);
+  const token=digest([library?.revision,gate?.head,p.signature,baseId,b.mode,alignment,fingerprint(live),changes,db.undo?.at]);
   const deletion=changes.some(c=>c.type==='移入回退点');
   const settings=changes.some(c=>virtual(c.rel));
-  const manualOnly=!!skipped.length||deletion||settings||!!gate&&changes.some(c=>['characters','OpenAI Settings','worlds','QuickReplies'].includes(kind(c.rel)))||changes.some(c=>c.type==='冲突');
+  const manualOnly=!!skipped.length||(library?changes.some(c=>library.review(c)):deletion||settings)||!!gate&&changes.some(c=>['characters','OpenAI Settings','worlds','QuickReplies'].includes(kind(c.rel)))||changes.some(c=>c.type==='冲突');
   if(b.op==='cloudPlan')return {token,alignment,changes,skipped,baseline:!!base,manualOnly};
   ok(b.op==='cloudApply'&&token===b.token6,'预览已过期，请重新比较');
   ok(!alignment.blocked,'请先完成齐羽并重新扫描');
   ok(!db.undo?.pending,'请先回退未完成的任务');
   if(b.automatic)ok((gate||p===points[0])&&base&&b.mode==='increment'&&!manualOnly,'需要手动确认');
-  const work=changes.filter(c=>c.type!=='保留'&&(c.type!=='冲突'||b.resolve==='source'));
-  ok(['source','local'].includes(b.resolve)||!changes.some(c=>c.type==='冲突'),'请选择冲突处理方式');
+  const work=changes.filter(c=>c.type!=='保留'&&(c.type!=='冲突'||(b.resolutions?.[c.rel]||b.resolve)==='source'));
+  ok(changes.every(c=>c.type!=='冲突'||['source','local'].includes(b.resolutions?.[c.rel]||b.resolve)),'请选择冲突处理方式');
   await prepare();
   const rows=[];
   if(task){task.stage=2;task.done=0;task.total=work.reduce((n,c)=>n+(src.get(c.rel)?.size||1),0);}
@@ -314,7 +334,8 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   }
   if(task)task.stage=4;
   await space(root,rows.reduce((n,r)=>n+(r.after?.size||0),0));
-  ok(fingerprint(live)===fingerprint(await inventory(keys)),'下载期间目标发生变化');
+  if(library)await library.fence();
+  ok(fingerprint(live)===fingerprint(await inventory(keys,false,library?.include)),'下载期间目标发生变化');
   if(gate){
    await gate.fence();
    ok(fingerprint(live)===fingerprint(await inventory(keys)),'等待接力期间目标已变化');
@@ -325,11 +346,16 @@ export function migration({root,db,ok,valid,kind,permit,fields,current,add,mater
   try{
    for(const r of rows)if(!r.rel.startsWith('@script:'))await write(r.rel,r.before?.hash,r.after);
    await writeScripts(rows.filter(r=>r.rel.startsWith('@script:')));
-   db.bases={...db.bases,[baseId]:Object.fromEntries([...src].map(([k,v])=>[k,v.hash]))};
-   if(rows.length)db.undo.pending=false;
+   db.bases={...db.bases,[baseId]:{...library?.keep,...Object.fromEntries([...src].map(([k,v])=>[k,v.hash]))}};
+   if(rows.length){
+    db.undo.pending=false;
+    if(library&&db.relay7){
+     delete db.relay7.applied;delete db.relay7.pending;db.relay7.recheck=true;
+    }
+   }
    await save();
   }catch(e){if(rows.length)await undo();throw e;}
   return {changed:rows.length};
  }
- return {local,remote,record,verify:async p=>ok(fingerprint(await inventory(p.keys))===fingerprint(p.files),'上传期间文件已变化，请重新保存')};
+ return {local,remote,record,inventory,fingerprint,verify:async p=>ok(fingerprint(await inventory(p.keys))===fingerprint(p.files),'上传期间文件已变化，请重新保存')};
 }

@@ -1,5 +1,6 @@
 import {scriptRows} from './relay.mjs';
 import {migration,reserved} from './migration.mjs';
+import {extraPath,locationOf} from './library.mjs';
 import {stop as stopCloud,protectedItem,update as updateCloud} from './cloud.mjs';
 // Local-only file history. Only paths from authenticated indexes may be restored.
 import fs from 'node:fs/promises';
@@ -76,7 +77,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
  const kind=r=>r.startsWith(special+'/')?special:r.split('/')[0];
  function permit(rel){
   const k=kind(rel);
-  return script(rel)||Object.hasOwn(fields,rel)||allowed(k)&&portable(rel)&&!blockedFile(path.basename(rel))
+  return script(rel)||Object.hasOwn(fields,rel)||extraPath(rel)&&portable(rel)&&!blockedFile(path.basename(rel))||allowed(k)&&portable(rel)&&!blockedFile(path.basename(rel))
     &&(!defaults.includes(k)||rel.endsWith('.jsonl'))&&!rel.split('/').slice(1).some(x=>x.startsWith('.'));
  }
  const init=()=>({v:1,opts:{history:false,auto:false,keys:defaults,backup:defaults,days:30,cap:0,minutes:15,cloudDays:0,background:false},items:[],rounds:[],seen:{},last:0});
@@ -227,7 +228,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     return reason?add(rel,b,reason,true):{rel,hash:sha(b),size:b.length};
    }
    let file;
-   try{file=await checked(root,rel);}catch(e){if(e.code==='ENOENT')return null;throw e;}
+   try{file=await checked(...locationOf(root,base,rel));}catch(e){if(e.code==='ENOENT')return null;throw e;}
    const before=await fs.lstat(file);
    const progress=task&&before.size>=8388608&&['比较航标','创建航标'].includes(task.source);
    if(progress){task.stage=2;task.total=before.size;task.done=0;}
@@ -236,7 +237,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     const s=sink(rel,reason,checkChat,visitRow);
     for await(const b of input){await s.push(b);onBytes?.(b.length);if(progress)task.done+=b.length;}
     const i=s.finish();
-    ok(i.size===before.size&&mark(before)===mark(await fs.lstat(await checked(root,rel))),'读取期间文件变动 · '+rel);
+    ok(i.size===before.size&&mark(before)===mark(await fs.lstat(await checked(...locationOf(root,base,rel)))),'读取期间文件变动 · '+rel);
     return i;
    }finally{input.destroy();}
   }
@@ -255,7 +256,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    ok(permit(rel));
    const virtual=script(rel)||Object.hasOwn(fields,rel);
    let file;
-   try{file=await checked(root,virtual?'settings.json':rel);}
+   try{file=await checked(...locationOf(root,base,virtual?'settings.json':rel));}
    catch(e){if(e.code==='ENOENT')return null;throw e;}
    const st=await fs.lstat(file);
    const raw=await fs.readFile(file);
@@ -312,7 +313,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     if(only&&!checkpoint&&!only.has(rel)&&!(Object.hasOwn(fields,rel)&&only.has('settings.json')))return;
     observed.add(rel);
     const virtual=Object.hasOwn(fields,rel);
-    const file=await checked(root,virtual?'settings.json':rel);
+    const file=await checked(...locationOf(root,base,virtual?'settings.json':rel));
     const st=await fs.lstat(file),sig=mark(st),prev=db.seen[rel];
 
     if(task){task.total+=st.size;task.count++;}
@@ -510,8 +511,9 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     await atomic(pointer,{path:seal(Buffer.from(input),'location').toString('base64')});
    }catch(e){await fs.rm(dest,{recursive:true,force:true});throw e;}
   }
-  const travel=migration({root,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env:()=>env(root),task,space});
+  const travel=migration({root,base,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env:()=>env(root),task,space});
   async function action(b,job){
+   if(b.op==='timeShelfActive')return {id:db.activeShelf,joined:!!db.relay7};
    if(b.op==='timeRelayInfo'){
     const source=await readJson(path.join(root,'settings.json'),64*MiB);
     let scripts=[],scriptIssue=false;
@@ -573,7 +575,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    return {cloudConfigured:!!db.cloud,running:job?.id===s.id,opts:db.opts,dir,custom,last:db.last,checked:db.checked,count:db.items.length,added:db.added,skipped:db.skipped,over:db.over,bytes:db.bytes,issue:job?.issue||job?.watchIssue};
   }
-  return {root,base,db,dir,unpack,travel,valid,commit:async()=>{await prepare();await save();},
+  return {root,base,db,dir,task,unpack,blocks,fromDisk,permit,travel,valid,commit:async()=>{await prepare();await save();},
    recover:async(i,source)=>{
     await prepare();const v=publish(await ingest(i.rel,'云端找回',source,i,!i.favorite));
     v.pin=true;v.fromDrive=true;v.favorite=!!i.favorite;await save();return {id:v.id};
@@ -581,7 +583,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
  }
  async function invoke(root,loc,folder,s,b){
   const scope=loc.scope;
-  const source={cloudPlan:'比较航标',timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
+  const source=b.op==='cloudShelf'?({scan:'扫描资料库',publish:'发布资料库',plan:'比较资料库',apply:'迁移'})[b.cmd]:{cloudPlan:'比较航标',timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
   const task=source?start(scope,source,b.op==='timeRestore'?4:1):null;
   let ctx;
   try{
@@ -641,7 +643,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
       try{
        const next=new Map();
        for(const k of chatKeys)await walk(root,k,async rel=>{
-        try{next.set(rel,mark(await fs.lstat(await checked(root,rel))));}
+        try{next.set(rel,mark(await fs.lstat(await checked(...locationOf(root,base,rel)))));}
         catch(e){if(e.code!=='ENOENT')throw e;}
        });
        if(live.get(scope)!==job)return;

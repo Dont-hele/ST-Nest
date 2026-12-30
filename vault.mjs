@@ -145,7 +145,7 @@ async function parsePayload(fd,key,id,out,permit,progress,select){
  }finally{session.fill(0);if(handle)await handle.close();}
 }
 export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base,env}){
- const cloud=cloudAPI({readJson,atomic,requireThat,encode,decode,header,open,idOK,stat});
+ const cloud=cloudAPI({readJson,atomic,requireThat,encode,decode,derive,header,open,idOK,stat});
  const time=timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat,space,exclusive,base});
  const exits=new Map(),sessions=new Map(),uploads=new Map(),progresses=new Map();
  const fail='无法解锁或校验。请检查密码、恢复码和文件完整性';
@@ -155,7 +155,7 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   cancelGuard(scope);clearTimeout(exits.get(scope));exits.delete(scope);
   time.drop(scope,idle);
   const old=sessions.get(scope);
-  if(old){clearTimeout(old.timer);old.key.fill(0);sessions.delete(scope);}
+  if(old){clearTimeout(old.timer);old.key.fill(0);for(const key of old.shelves?.values()||[])key.fill(0);sessions.delete(scope);}
  }
  function touch(scope,s){
   clearTimeout(s.timer);

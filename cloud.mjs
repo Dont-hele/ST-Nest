@@ -1,3 +1,4 @@
+import {shelf} from './library.mjs';
 import {alignBatch,pack,uniqueSource,key as identity,logical} from './qiyu.mjs';
 import {relay} from './relay.mjs';
 import {driveAPI,validId,digest,shutdown} from './drive.mjs';
@@ -82,11 +83,23 @@ export function cloudAPI(deps){
    case 'driveDisconnect':stop(loc.scope);await drive.disconnect(loc);return {ok:true};
    case 'driveList':{
     const d=await drive.connect(loc);
-    return {folders:(await list(d)).map(({id,name})=>({id,name}))};
+    const folders=(await list(d)).map(({id,name})=>({id,name}));
+    if(b.shelves)for(const f of await d.list())if(/^Nest74-[a-f0-9-]{36}-[pu]-/.test(f.name))folders.push({id:f.id,name:f.name,shelf:true,at:f.modifiedTime});
+    return {folders};
    }
    case 'driveJoin':{
-    const d=await drive.connect(loc),f=await choose(d,b.remote);
-    const x=await index(d,f),conf=header(x.doc.h);
+    const d=await drive.connect(loc);
+    let x;
+    if(b.shelf){
+     const f=(await d.list()).find(f=>f.id===b.remote&&f.name.startsWith('Nest74-'));
+     ok(f,'未找到资料库');
+     const row=(await d.list(f.id)).find(r=>r.name==='join');
+     ok(row,'缺少找回信息');
+     const doc=JSON.parse(await d.get(row.id,65536));
+     ok(f.name.startsWith('Nest74-'+doc.h.id+'-'));
+     x={doc,read:key=>decode(key,Buffer.from(doc.proof,'base64'),f.id+JSON.stringify(doc.h))};
+    }else x=await index(d,await choose(d,b.remote));
+    const conf=header(x.doc.h);
     ok(idOK(conf.id)&&!b.ticket);
     const {key}=await open(conf,{password:b.password,recovery:b.recovery});
     const k=keyFor(key,conf.id);
@@ -258,6 +271,15 @@ export function cloudAPI(deps){
  }
  async function action(loc,folder,s,ctx,b,env,gate){
   const scope=loc.scope,j=jobs.get(scope);
+  if(b.op==='cloudShelf'){
+   const d=await drive.connect(loc);
+   const join=async uid=>{
+    const h=header(await readJson(path.join(folder,'key.json')));
+    const proof=encode(keyFor(s.key,s.id),Buffer.from('join'),uid+JSON.stringify(h)).toString('base64');
+    await d.put(uid,'join',json({h,proof}));
+   };
+   return shelf({d,loc,s,ctx,b,ok,encode,decode,derive:deps.derive,join});
+  }
   if(b.op==='cloudRelay'){
    const db=ctx.db,me=loc.device.id;
    ok(j&&j.id===s.id&&db.cloud,'请先启用本仓库云备份');
