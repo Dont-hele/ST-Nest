@@ -45,3 +45,21 @@ try{
  assert(compare(env(c),env(b),[]).blocked);
  console.log('PASS extensionless text, UTF-8 boundaries, raw bytes, large files, content, missing, limits and old beacons');
 }finally{await fs.rm(tmp,{recursive:true,force:true});}
+
+for(const [name,codes] of [['2749.index.js',[133,27]],['5092.index.js',[1]],['index.js',[133]]]){
+ const source='const data="'+String.fromCharCode(...codes)+'";';
+ const win=await fp(source+'\r\n',name),unix=await fp(source+'\n',name);
+ assert.equal(win[0],unix[0]);
+ assert.notEqual(win[1],unix[0]);
+ assert.notEqual(win[0],(await fp('const data="";\n',name))[0]);
+}
+for(const [name,data] of [['index.js',[0]],['index.js',[255]],['LICENSE',[27]],['font.ttf',[65]]]){
+ assert.notEqual((await fp([...data,13,10],name))[0],(await fp([...data,10],name))[0]);
+}
+const rows=Array.from({length:142},(_,i)=>['file'+i,'lf']);
+const report=details({entries:[...rows,['pc','one'],['index.js','a']]},
+ {entries:[...rows.map(([f,h])=>[f,h,'crlf']),['phone','two'],['index.js','b']]});
+assert.equal(report.counts.format,142);
+assert.equal(report.files.length,100);
+assert.deepEqual(report.files.slice(0,4).map(r=>r.kind),['content','local','remote','format']);
+console.log('PASS bundled scripts, control bytes, fonts and prioritized diagnostics');
