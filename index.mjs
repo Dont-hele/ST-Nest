@@ -1,3 +1,4 @@
+import {status as driveState,closeCloud} from './cloud.mjs';
 import {vaultAPI} from './vault.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -8,7 +9,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.4.2';
+const version='0.1.0-alpha.5';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -81,7 +82,19 @@ async function scan(root, collect){
    if(ent.isDirectory()){
     const target=path.join(dir,ent.name);
     const meta=await metadata(target,server?'package.json':'manifest.json');
-    addons.push({scope,id:ent.name,version:clean(meta?.version)||'未知'});
+    let revision='',source='';
+    try{
+     const dot=path.join(target,'.git'),st=await fs.lstat(dot);
+     if(st.isDirectory()){
+      const read=async name=>{const file=path.join(dot,name),s=await fs.lstat(file);return s.isFile()&&s.size<131072?(await fs.readFile(file,'utf8')).trim():'';};
+      const head=await read('HEAD'),ref=head.match(/^ref: (refs\/heads\/[a-z0-9._/-]+)$/i);
+      const value=ref&&!ref[1].includes('..')?await read(ref[1]):head;
+      if(/^[0-9a-f]{40,64}$/i.test(value))revision=value.slice(0,12);
+      const repo=(await read('config')).match(/url\s*=\s*[^\s]*github\.com[/:]([\w.-]+\/[\w.-]+)/i);
+      if(repo)source=repo[1].replace(/\.git$/,'');
+     }
+    }catch{}
+    addons.push({scope,id:ent.name,version:clean(meta?.version)||'未知',revision,source});
    }else if(server&&ent.isFile()&&/\.m?js$/i.test(ent.name))addons.push({scope,id:ent.name,version:'未知'});
   }
  }
@@ -244,12 +257,13 @@ async function history(loc){
  return items.sort((a,b)=>b.at.localeCompare(a.at));
 }
 import {stopAll,signal,hint} from './time.mjs';
-export async function exit(){stopAll();}
+export async function exit(){stopAll();closeCloud();}
 async function exclusive(fn){
  if(busy)return false;
  busy=true;try{await fn();return true;}finally{busy=false;}
 }
-const cryptoVault=vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base});
+const cryptoVault=vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base,env:root=>envs.get(root)});
+const envs=new Map();
 let busy=false;
 const tickets=new Map();
 export async function init(router){
@@ -269,7 +283,7 @@ export async function init(router){
    if(req.body?.watch42&&loc.device.state==='bound'&&req.body.id===loc.device.id&&
      (req.secure||['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress))){
     if(req.body.hint===true)hint(loc.scope);
-    return res.json({...out,time:signal(loc.scope)});
+    return res.json({...out,time:signal(loc.scope),cloud:driveState(loc.scope)});
    }
    res.json(out);
   }catch{res.status(403).json({error:'请重新扫描'});}
@@ -285,10 +299,10 @@ export async function init(router){
     requireThat(root!==path.parse(root).root&&root!==path.resolve(base));
     const loc=await location(root);
     if(op==='scan'){
-     const data=await scan(root);
+     const data=await scan(root);envs.set(root,{host:data.host,addons:data.addons});
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,version,protocol,time4:true,time42:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,version,protocol,time4:true,time42:true,cloud5:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));

@@ -1,0 +1,143 @@
+// Run from a checkout with Node >=24.7. No real profile, cloud, or HTTP server.
+if(require.main===module){
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),assert=require('node:assert/strict');
+const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'nest4-'));
+process.env.HOME=process.env.USERPROFILE=tmp;
+const root=tmp+'/data/user',app=tmp+'/st',plugin=app+'/plugins/ST-Nest';
+const chat='chats/sample/alpha.jsonl',group='group chats/team.jsonl';
+const log=text=>JSON.stringify({chat_metadata:{}})+'\n'+JSON.stringify({mes:text,name:'bot',is_user:false,swipes:[text,'other'],swipe_id:0});
+const write=(rel,v)=>{fs.mkdirSync(path.dirname(root+'/'+rel),{recursive:true});fs.writeFileSync(root+'/'+rel,v);};
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+(async()=>{
+ fs.mkdirSync(plugin,{recursive:true});
+ for(const file of ['index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
+ fs.writeFileSync(app+'/package.json',JSON.stringify({version:process.env.ST_TEST_VERSION||'1.19.0'}));
+ const routes={};const nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
+ await nest.init({post:(route,fn)=>routes[route]=fn});
+ const auth={};
+ async function request(route,body){
+  const reply={code:200,set(){},type(){},end(v){this.data=v;},json(v){this.data=v;},status(c){this.code=c;return this;}};
+  await routes['/'+route]({socket:{remoteAddress:'127.0.0.1'},user:{profile:{admin:true},directories:{root}},body:{...auth,...body}},reply);
+  return reply;
+ }
+ async function call(op,x={},fails=false){
+  let r;for(let i=0;i<50;i++){r=await request('vault',{op,...x});if(r.code!==409)break;await delay(100);}
+  assert.equal(r.code,fails?400:200,op+' '+r.data?.error);
+  return r.data;
+ }
+ write(chat,log('original-secret'));write(group,log('team'));write('worlds/x.json','{}');
+ write('settings.json',JSON.stringify({power_user:{personas:{a:1}},extension_settings:{regex:[1],test:2},secret:'outside'}));
+ const scan=(await request('scan')).data;auth.token=scan.token;
+ auth.id=(await request('bind',{state:'new',name:'fixture'})).data.id;
+ const crypto=require('node:crypto');
+ const {Drive,digest}=await import(require('node:url').pathToFileURL(plugin+'/drive.mjs'));
+ const {due}=await import(require('node:url').pathToFileURL(plugin+'/cloud.mjs'));
+ for(const mode of ['manual','instant','interval','smart']){
+  const j={first:10,changed:300000,cfg:{mode,minutes:1},db:{items:[]}};
+  assert.equal(due(j,300011),mode!=='manual');
+ }
+ const chunks=Buffer.alloc(1048580,3);let calls=0;
+ await new Drive(async(url,o)=>{
+  calls++;
+  if(calls===1)return new Response(null,{headers:{location:'https://www.googleapis.com/upload/drive/v3/files?id=fake'}});
+  if(calls===2)throw Error('offline');
+  if(calls===3)return new Response(null,{status:308,headers:{range:'bytes=0-1048575'}});
+  assert.equal(o.body.length,4);
+  return Response.json({id:'remote1',sha256Checksum:digest(chunks)});
+ }).put('parent','demo',chunks);
+ assert.equal(calls,4);
+ const localFetch=global.fetch;
+ const files=new Map();let offline=false;
+ global.fetch=async url=>{
+  if(String(url).includes('oauth2.googleapis.com'))return Response.json({access_token:'test',expires_in:3600,refresh_token:'fixture-token',scope:'https://www.googleapis.com/auth/drive.file'});
+  if(String(url).includes('/about?'))return Response.json({user:{permissionId:'account1'}});
+  throw Error('unexpected request');
+ };
+ async function authorize(){
+  const {url}=await call('driveBegin',{client:{web:{client_id:'mocked.apps.googleusercontent.com',client_secret:'fixture',redirect_uris:['http://127.0.0.1:43871/nest5']}}});
+  const p=new URL(url).searchParams;
+  assert.equal(p.get('code_challenge_method'),'S256');
+  assert.equal((await localFetch(p.get('redirect_uri')+'?state=no')).status,400);
+  assert((await (await localFetch(p.get('redirect_uri')+'?state='+p.get('state')+'&code=fixture')).text()).includes('授权成功'));
+ }
+ await authorize();
+ Drive.prototype.list=async parent=>{if(offline)throw Error('offline');return [...files.values()].filter(i=>i.parent===parent);};
+ Drive.prototype.folder=async name=>{const id=crypto.randomUUID();files.set(id,{name,id});return id;};
+ Drive.prototype.put=async(parent,name,raw,id=crypto.randomUUID())=>{
+  const f={id,name,parent,raw,sha256Checksum:digest(raw)};files.set(id,f);return f;
+ };
+ Drive.prototype.get=async id=>files.get(id).raw;
+ const password='test-pass-cloud-123';
+ const v=await call('new',{name:'private-name',password,remember:true});
+ auth.box=v.id;auth.handle=v.handle;
+ await call('timeCapture');
+ const prefs={enabled:true,mode:'manual',policy:'trash',days:30,minutes:15};
+ assert.equal((await call('cloudSettings',prefs)).pending,2);
+ async function push(){
+  await call('cloudPush');for(let n=0;n<100;n++){
+   const v=await call('driveStatus');if(!v.active)return v;await delay(20);
+  }
+  assert.fail('timeout');
+ }
+ offline=true;assert((await push()).error);
+ await call('lock');offline=false;
+ auth.handle=(await call('unlock',{password})).handle;
+ assert.equal((await call('driveStatus')).pending,2);
+ const uploaded=await push();assert(!uploaded.error,uploaded.error);assert.equal(uploaded.pending,0);
+ const size=files.size;await push();assert.equal(files.size,size);
+ for(const f of files.values())if(f.raw)for(const text of [v.ticket,password,v.recovery,'original-secret','alpha.jsonl','private-name','fixture-token'])assert(!f.raw.includes(text));
+ const remote=(await call('driveList')).folders[0].id;
+ const old=await call('cloudHistory',{remote});assert.equal(old.total,2);
+ fs.unlinkSync(root+'/'+chat);await call('timeCapture');await push();
+ const trash=await call('cloudHistory',{remote,trash:true});assert.equal(trash.total,1);
+ await call('cloudSettings',{...prefs,policy:'keep'});await push();
+ assert.equal((await call('cloudHistory',{remote})).total,2);
+ await call('cloudSettings',{...prefs,policy:'confirm'});assert.equal((await push()).approval,1);
+ const approval=await call('cloudDeletes');assert.equal(approval.items.length,1);
+ await call('cloudPush',{confirm:true,items:['wrong-id']});
+ while((await call('driveStatus')).active)await delay(20);
+ assert.equal((await call('cloudHistory',{remote})).total,2);
+ await call('cloudSettings',prefs);await push();
+ assert.equal((await call('cloudHistory',{remote,trash:true})).total,1);
+ const oldBlock=[...files.values()].find(i=>i.name.endsWith('.obj'));
+ assert(oldBlock);
+ const pv=await call('preferences5',{remember:true,minutes:19});
+ assert.equal(pv.minutes,19);assert(pv.ticket);
+ await call('lock');auth.handle=(await call('unlock',{ticket:pv.ticket})).handle;
+ await call('cloudSettings',{...prefs,policy:'confirm'});
+ await push();
+ const confirm=await call('cloudDeletes');
+ const snapshot=structuredClone([...files.entries()]);
+ const origFetch=global.fetch;
+ global.fetch=async(url,o)=>{
+  if(o.method==='PATCH'){
+   assert.deepEqual(JSON.parse(o.body),{trashed:true});
+   assert(files.delete(url.split('/').at(-1)));return Response.json({});
+  }
+  return origFetch(url,o);
+ };
+ await call('cloudPush',{confirm:true,items:confirm.items});
+ while((await call('driveStatus')).active)await delay(20);
+ assert.equal((await call('cloudHistory',{remote,trash:true})).total,0);
+ assert.equal((await call('cloudHistory',{remote})).total,1);
+ global.fetch=origFetch;
+ files.clear();for(const [id,f] of snapshot)files.set(id,{...f,raw:f.raw&&Buffer.from(f.raw)});
+ console.log('PASS keep, recycle, reject mismatched confirmation, confirm removal, preferences');
+ await call('lock');
+ const vault=tmp+'/.migratory-nest/'+scan.scope+'/encrypted/'+v.id;
+ fs.renameSync(vault,vault+'.offline');
+ await call('driveJoin',{remote,password:'invalid-password'},true);
+ await call('driveJoin',{remote,recovery:v.recovery});
+ auth.handle=(await call('unlock',{password})).handle;
+ const args={remote,entry:trash.items[0].id};
+ const damaged=[...files.values()].filter(i=>i.name.endsWith('.obj'));
+ for(const f of damaged)f.raw[0]^=1;
+ await call('cloudRecover',args,true);
+ for(const f of damaged)f.raw[0]^=1;
+ const restored=await call('cloudRecover',args);
+ assert((await call('timeExport',{entry:restored.id})).equals(Buffer.from(log('original-secret'))));
+ assert(!fs.existsSync(root+'/'+chat));await nest.exit();
+ global.fetch=localFetch;
+ console.log('PASS PKCE callback, queue restart, resumable transfer, privacy, trash, recovery, tamper, no overwrite');
+})().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>fs.rmSync(tmp,{force:true,recursive:true}));
+}

@@ -1,3 +1,4 @@
+import {cloudAPI} from './cloud.mjs';
 import {timeAPI} from './time.mjs';
 import {pipeline} from 'node:stream/promises';
 // NEST3. Password and recovery code independently wrap a random vault key.
@@ -142,8 +143,9 @@ async function parsePayload(fd,key,id,out,permit,progress,select){
   }
  }finally{session.fill(0);if(handle)await handle.close();}
 }
-export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base}){
- const time=timeAPI({encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat,space,exclusive,base});
+export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list,checked,verify,allowed,blockedFile,safeName,exclusive,base,env}){
+ const cloud=cloudAPI({readJson,atomic,requireThat,encode,decode,header,open,idOK,stat});
+ const time=timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat,space,exclusive,base});
  const sessions=new Map(),uploads=new Map(),progresses=new Map();
  const fail='无法解锁或校验。请检查密码、恢复码和文件完整性';
  const permit=rel=>{const parts=rel.split('/');return allowed(parts[0]==='.st-bainiaodata'?parts.slice(0,3).join('/'):parts[0])&&!blockedFile(parts.at(-1));};
@@ -180,6 +182,10 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   requireThat(typeof crypto.argon2==='function','本机 Node.js 缺少 Argon2 支持，请使用带该接口的 Node.js 24.7+');
   const top=await directory(vault,'encrypted',true);
   const vaults=async()=> (await fs.readdir(top,{withFileTypes:true})).filter(e=>e.isDirectory()&&idOK(e.name)).map(e=>e.name);
+  if(typeof op==='string'&&op.startsWith('drive')){
+   const result=await cloud.pre(loc,b,top);
+   requireThat(result,'未知云端操作');return result;
+  }
   if(op==='vaults')return {vaults:await vaults()};
   if(op==='lock'){drop(scope);return {ok:true};}
   if(op==='new'||op==='unlock'){
@@ -265,6 +271,16 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   touch(scope,s);
   const folder=await directory(top,s.id),config=path.join(folder,'key.json'),conf=await readJson(config);
   check(conf?.id===s.id);
+  if(op==='preferences5'){
+   const ttl=timeout(b.minutes);
+   let ticket;
+   if(b.remember===true){
+    ticket=random(32).toString('base64url');
+    conf.device=wrap(Buffer.from(ticket,'base64url'),s.key,magic+s.id+'device');
+   }else delete conf.device;
+   await atomic(config,conf);s.ttl=ttl;return {ticket,minutes:ttl/60000};
+  }
+  if(typeof op==='string'&&op.startsWith('cloud'))return time.invoke(root,loc,folder,s,b);
   if(typeof op==='string'&&op.startsWith('time')&&op!=='timeArm'){
    const out=await time.invoke(root,loc,folder,s,b);
    if(op==='timeExport'){
@@ -360,7 +376,7 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   const active=current&&b.handle===current.handle?current:null;
   if(active)clearTimeout(active.timer);
   try{return await route(root,loc,b,res);}
-  catch(e){if(e instanceof Notice)throw e;throw new Notice(['import','unlock','password','decrypt','check'].includes(b.op)?fail:'操作失败，请检查文件和磁盘空间');}
+  catch(e){if(e instanceof Notice)throw e;if(/^cloud|^drive/.test(b.op)&&b.op!=='driveJoin')throw new Notice(e.message==='auth'?'请先连接 Google Drive 或重新授权':'云端请求失败，请检查授权、网络和数据完整性');throw new Notice(['driveJoin','import','unlock','password','decrypt','check'].includes(b.op)?fail:'操作失败，请检查文件和磁盘空间');}
   finally{
    if(active&&active===sessions.get(loc.scope))touch(loc.scope,active);
    progresses.delete(loc.scope);

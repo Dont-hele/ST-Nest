@@ -1,3 +1,4 @@
+import {stop as stopCloud,protectedItem,update as updateCloud} from './cloud.mjs';
 // Local-only file history. Only paths from authenticated indexes may be restored.
 import fs from 'node:fs/promises';
 import sync from 'node:fs';
@@ -64,7 +65,7 @@ export function stopTime(scope){
  const job=live.get(scope);if(job){clearTimeout(job.wake);clearInterval(job.safety);clearTimeout(job.pulse);clearTimeout(job.follow);clearInterval(job.clock);for(const w of job.watch)w.close();job.key.fill(0);live.delete(scope);}
 }
 export function stopAll(){for(const scope of live.keys())stopTime(scope);stats.clear();}
-export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat:ok,space,exclusive,base}){
+export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat:ok,space,exclusive,base}){
  const valid=k=>typeof k==='string'&&(allowed(k)||Object.hasOwn(fields,k));
  const kind=r=>r.startsWith(special+'/')?special:r.split('/')[0];
  function permit(rel){
@@ -104,7 +105,7 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
     else if(ent.isFile()&&permit(rel))await visit(rel);
    }
   }
- async function context(root,folder,s,task){
+ async function context(root,folder,s,task,scope){
   const master=Buffer.from(crypto.hkdfSync('sha256',s.key,Buffer.from(s.id),'nest/time4',32));
   const seal=(v,id)=>encode(master,v,'time4/'+s.id+'/'+id);
   const reveal=(v,id)=>decode(master,v,'time4/'+s.id+'/'+id);
@@ -127,7 +128,7 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
    const temp=path.join(dir,'.'+uid());
    const h=await fs.open(temp,'wx',0o600);
    try{await h.writeFile(data);await h.sync();}finally{await h.close();}
-   await fs.rename(temp,index);
+   await fs.rename(temp,index);updateCloud(scope,db,dir);
   }
   async function prepare(){
    if(!exists&&!(await stat(dir))){
@@ -145,8 +146,8 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
   async function add(rel,bytes,reason){
    ok(permit(rel)&&bytes.length<=max);
    const hash=sha(bytes);
-   const previous=db.items.findLast(i=>!i.favorite&&i.rel===rel);
-   if(previous?.hash===hash&&reason!=='恢复前'&&reason!=='珍藏'){
+   const previous=db.items.findLast(i=>!i.favorite&&!i.fromDrive&&i.rel===rel);
+   if(reason!=='云端找回'&&previous?.hash===hash&&reason!=='恢复前'&&reason!=='珍藏'){
     for(const id of previous.parts)await unpack(id,await read(object(id),block+4096));
     return previous;
    }
@@ -200,7 +201,7 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
    for(const [rel,rec] of Object.entries(db.seen))latest.set(rel,rec.id);
    const keep=new Set(db.rounds.at(-1)?.files||[]),remove=new Set();
    for(const item of db.items){
-    if(item.pin||item.favorite||item.pending||latest.get(item.rel)===item.id&&(!db.seen[item.rel]?.deleted||db.seen[item.rel]?.deleted>=cut)||keep.has(item.id))continue;
+    if(protectedItem(scope,item,db)||item.pin||item.favorite||item.pending||latest.get(item.rel)===item.id&&(!db.seen[item.rel]?.deleted||db.seen[item.rel]?.deleted>=cut)||keep.has(item.id))continue;
     if(item.at>=cut&&(!cap||size<=cap*MiB))continue;
     remove.add(item.id);
     for(const id of item.parts){counts.set(id,counts.get(id)-1);if(!counts.get(id))size-=sizes.get(id);}
@@ -448,9 +449,15 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
     else ok(false);
     await save();return {ok:true};
    }
-   return {running:job?.id===s.id,opts:db.opts,dir,custom,last:db.last,checked:db.checked,count:db.items.length,added:db.added,skipped:db.skipped,over:db.over,bytes:db.bytes,issue:job?.issue||job?.watchIssue};
+   return {cloudConfigured:!!db.cloud,running:job?.id===s.id,opts:db.opts,dir,custom,last:db.last,checked:db.checked,count:db.items.length,added:db.added,skipped:db.skipped,over:db.over,bytes:db.bytes,issue:job?.issue||job?.watchIssue};
   }
-  return {db,action,capture,dispose:()=>master.fill(0)};
+  return {db,dir,unpack,commit:async()=>{await prepare();await save();},
+   recover:async(i,bytes)=>{
+    ok(permit(i.rel)&&bytes.length===i.size&&sha(bytes)===i.hash,'云端内容校验失败');
+    if(defaults.includes(kind(i.rel))&&!i.favorite)parseChat(bytes);
+    await prepare();const v=await add(i.rel,bytes,'云端找回');
+    v.pin=true;v.fromDrive=true;v.favorite=!!i.favorite;await save();return {id:v.id};
+   },action,capture,dispose:()=>master.fill(0)};
  }
  async function invoke(root,loc,folder,s,b){
   const scope=loc.scope;
@@ -458,10 +465,11 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
   const task=source?start(scope,source,b.op==='timeRestore'?4:1):null;
   let ctx;
   try{
-   ctx=await context(root,folder,s,task);
+   ctx=await context(root,folder,s,task,scope);
+   if(b.op.startsWith('cloud'))return await cloud.action(loc,folder,s,ctx,b,env(root));
    const result=await ctx.action(b,live.get(scope));
    if(['timeArm','timeSettings','timeMove'].includes(b.op)){
-    stopTime(scope);
+    stopTime(scope);await cloud.arm(loc,folder,s,ctx.db,ctx.dir,env(root));
     const opts=ctx.db.opts;
     if(opts.auto||opts.history){
      const job={id:s.id,key:Buffer.from(s.key),background:opts.background,watch:[],queue:new Set(),issue:''};
@@ -475,7 +483,7 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
        const done=await exclusive(async()=>{
         task=start(scope,first?'首次检查':source);
         ok((await readJson(loc.pin))?.id===loc.device.id&&(await readJson(loc.local))?.id===loc.device.id);
-        const c=await context(root,folder,job,task);
+        const c=await context(root,folder,job,task,scope);
         const queue=job.queue;job.queue=new Set();
         try{
          await c.capture({periodic:full,only:full?null:queue});
@@ -565,5 +573,5 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
    return result;
   }catch(e){finish(scope,task,null,true);throw e;}finally{ctx?.dispose();}
  }
- return {invoke,drop(scope,idle){if(!idle||!live.get(scope)?.background)stopTime(scope);}};
+ return {invoke,drop(scope,idle){if(!idle||!live.get(scope)?.background){stopTime(scope);stopCloud(scope);}}};
 }

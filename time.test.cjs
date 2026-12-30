@@ -10,7 +10,7 @@ const write=(rel,v)=>{fs.mkdirSync(path.dirname(root+'/'+rel),{recursive:true});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  fs.mkdirSync(plugin,{recursive:true});
- for(const file of ['index.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
+ for(const file of ['index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
  fs.writeFileSync(app+'/package.json',JSON.stringify({version:process.env.ST_TEST_VERSION||'1.19.0'}));
  const routes={};const nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
  await nest.init({post:(route,fn)=>routes[route]=fn});
