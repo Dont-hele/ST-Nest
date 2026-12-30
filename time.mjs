@@ -20,10 +20,50 @@ const special='.st-bainiaodata/storage-v1/records';
 const mark=s=>[s.ino,s.size,s.mtimeMs,s.ctimeMs].join('/');
 const stamp=()=>Date.now();
 const live=new Map();
-export function stopTime(scope){
- const job=live.get(scope);if(job){clearTimeout(job.wake);clearInterval(job.clock);for(const w of job.watch)w.close();job.key.fill(0);live.delete(scope);}
+// Only counters and fixed labels leave this process. Never store paths, messages or credentials here.
+const stats=new Map();
+function trace(scope){
+ if(!stats.has(scope))stats.set(scope,{log:[]});
+ return stats.get(scope);
 }
-export function stopAll(){for(const scope of live.keys())stopTime(scope);}
+function log(scope,event){
+ const t=trace(scope);
+ t.log.unshift({at:stamp(),event});t.log.length=Math.min(t.log.length,24);
+}
+function start(scope,source,stage=1){
+ const h=trace(scope);
+ const task={id:uid(),source,stage,started:stamp(),files:0,count:0,total:0,done:0};
+ h.active=task;
+ return task;
+}
+function finish(scope,task,db,failed=false){
+ if(!task)return;
+ const h=trace(scope);
+ if(h.active!==task)return;
+ delete h.active;
+ const at=stamp(),capture=task.source!=='恢复'&&task.source!=='迁移';
+ const result={...task,at,ms:at-task.started,added:capture&&!failed?db?.added||0:0,
+  skipped:capture&&!failed?db?.skipped||0:0,failed,stage:failed?6:5};
+ if(!failed&&result.skipped)result.stage=6;
+ const meaningful=failed||result.skipped||result.added||!['复查','前端事件','文件监听'].includes(task.source);
+ if(meaningful){
+  h.last=result;
+  log(scope,task.source+(failed?' · 任务中断':!capture?' · 已完成':' · 新增 '+result.added+' · 跳过 '+result.skipped));
+ }
+}
+export function signal(scope){
+ const t=trace(scope),j=live.get(scope);
+ return {active:t.active,last:t.last,checked:t.checked,running:!!j,history:!!j?.history,log:t.log};
+}
+export function hint(scope){
+ const job=live.get(scope);
+ if(job?.history)job.hint();
+ return {running:!!job,history:!!job?.history};
+}
+export function stopTime(scope){
+ const job=live.get(scope);if(job){clearTimeout(job.wake);clearInterval(job.safety);clearTimeout(job.pulse);clearTimeout(job.follow);clearInterval(job.clock);for(const w of job.watch)w.close();job.key.fill(0);live.delete(scope);}
+}
+export function stopAll(){for(const scope of live.keys())stopTime(scope);stats.clear();}
 export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,readJson,blockedFile,portable,requireThat:ok,space,exclusive,base}){
  const valid=k=>typeof k==='string'&&(allowed(k)||Object.hasOwn(fields,k));
  const kind=r=>r.startsWith(special+'/')?special:r.split('/')[0];
@@ -51,7 +91,20 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
    &&(inDir(home,abs)||process.env.NEST_HISTORY_HOME&&path.resolve(process.env.NEST_HISTORY_HOME)===abs),'请选择主目录内已存在的独立目录，或服务器指定的 NEST_HISTORY_HOME');
   return directory(abs,'nest-history-'+path.basename(folder),create);
  }
- async function context(root,folder,s){
+  async function walk(root,k,visit,prefix=k,depth=0){
+   ok(depth<=70);const here=path.join(root,prefix);
+   if(!depth){
+    let p=root;
+    for(const part of k.split('/')){p=await directory(p,part);if(!await stat(p))return;}
+   }
+   for(const ent of await fs.readdir(here,{withFileTypes:true})){
+    if(ent.name.startsWith('.')||ent.isSymbolicLink())continue;
+    const rel=prefix+'/'+ent.name;
+    if(ent.isDirectory()){await directory(here,ent.name);await walk(root,k,visit,rel,depth+1);}
+    else if(ent.isFile()&&permit(rel))await visit(rel);
+   }
+  }
+ async function context(root,folder,s,task){
   const master=Buffer.from(crypto.hkdfSync('sha256',s.key,Buffer.from(s.id),'nest/time4',32));
   const seal=(v,id)=>encode(master,v,'time4/'+s.id+'/'+id);
   const reveal=(v,id)=>decode(master,v,'time4/'+s.id+'/'+id);
@@ -132,19 +185,6 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
    }
    return json(out);
   }
-  async function walk(k,visit,prefix=k,depth=0){
-   ok(depth<=70);const here=path.join(root,prefix);
-   if(!depth){
-    let p=root;
-    for(const part of k.split('/')){p=await directory(p,part);if(!await stat(p))return;}
-   }
-   for(const ent of await fs.readdir(here,{withFileTypes:true})){
-    if(ent.name.startsWith('.')||ent.isSymbolicLink())continue;
-    const rel=prefix+'/'+ent.name;
-    if(ent.isDirectory()){await directory(here,ent.name);await walk(k,visit,rel,depth+1);}
-    else if(ent.isFile()&&permit(rel))await visit(rel);
-   }
-  }
   // Publish catalog before collecting unreferenced blocks, so interruption leaves only orphans.
   async function prune(){
    const {days,cap}=db.opts,cut=days?stamp()-days*86400000:0;
@@ -175,9 +215,10 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
    await prepare();
    const o=db.opts,checkpoint=o.auto&&(manual||stamp()-db.last>=o.minutes*60000);
    const keys=new Set([...(o.history||manual?o.keys:[]),...(checkpoint?o.backup:[])]);
-   if(!keys.size)return;
+   if(!keys.size){db.added=0;db.skipped=0;return;}
    const observed=new Set(),round=[],before=db.items.length,known=new Set(db.items.map(i=>i.id));
    let skipped=0;
+   const pending=[];
    const visit=async rel=>{
     if(only&&!checkpoint&&!only.has(rel)&&!(Object.hasOwn(fields,rel)&&only.has('settings.json')))return;
     observed.add(rel);
@@ -185,8 +226,12 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
     const file=await checked(root,virtual?'settings.json':rel);
     const st=await fs.lstat(file),sig=mark(st),prev=db.seen[rel];
     if(st.size>max){skipped++;return;}
+    if(task){task.total+=st.size;task.count++;}
+    pending.push({rel,st,sig,prev});
+   };
+   const processFile=async({rel,st,sig,prev})=>{
     let item;
-    if(!manual&&prev?.sig===sig&&!prev.deleted&&known.has(prev.id))item=prev;
+    if(!manual&&(!only||!only.has(rel))&&prev?.sig===sig&&!prev.deleted&&known.has(prev.id))item=prev;
     else{
      const bytes=await current(rel);if(!bytes){skipped++;return;}
      if(defaults.includes(kind(rel))){
@@ -203,8 +248,15 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
      for(const rel of only)if(kind(rel)===k&&permit(rel)){
       try{await visit(rel);}catch(e){if(e.code!=='ENOENT')throw e;}
      }
-    }else await walk(k,visit);
+    }else await walk(root,k,visit);
    }
+   if(task)task.stage=2;
+   for(const file of pending){
+    try{await processFile(file);}
+    catch(e){if(e.code!=='ENOENT')throw e;skipped++;}
+    if(task){task.files++;task.done+=file.st.size;}
+   }
+   if(task)task.stage=3;
    if(!skipped)for(const [rel,rec] of Object.entries(db.seen)){
     if(keys.has(kind(rel))&&(!only||checkpoint||only.has(rel))&&!observed.has(rel)&&!rec.deleted)
      rec.deleted=stamp();
@@ -216,6 +268,10 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
    }
    db.skipped=skipped;db.checked=stamp();db.added=db.items.length-before;
    if(periodic||manual||checkpoint)await prune();else await save();
+   if(task){
+    const saved=JSON.parse(reveal(await read(index,64*MiB),'catalog'));
+    ok(saved.checked===db.checked&&saved.items.length===db.items.length,'历史索引复核失败');
+   }
   }
   function parseChat(bytes){
    const rows=bytes.toString().trim().split(/\r?\n/).map(v=>JSON.parse(v));
@@ -361,7 +417,7 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
     const round=b.round?db.rounds.find(r=>r.id===b.round):null;
     if(b.round)ok(round);
     const filter=round?new Set(round.files):null;
-    const rows=db.items.filter(i=>(!filter||filter.has(i.id))&&(!b.star||i.pin||i.favorite)&&i.rel.toLowerCase().includes(find)).reverse();
+    const rows=db.items.filter(i=>(!filter||filter.has(i.id))&&(!b.star||i.pin||i.favorite)&&(b.filter!=='favorite'||i.favorite)&&(b.filter!=='locked'||i.pin&&!i.favorite)&&i.rel.toLowerCase().includes(find)).reverse();
     const offset=Math.max(0,Number(b.offset)||0);
     return {items:rows.slice(offset,offset+25).map(({rel,id,at,size,reason,pin,favorite})=>({rel,id,at,size,reason,pin,favorite,deleted:!!db.seen[rel]?.deleted})),total:rows.length,
      rounds:db.rounds.slice(-100).reverse().map(r=>({id:r.id,at:r.at,count:r.files.length}))};
@@ -398,8 +454,11 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
  }
  async function invoke(root,loc,folder,s,b){
   const scope=loc.scope;
-  const ctx=await context(root,folder,s);
+  const source={timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
+  const task=source?start(scope,source,b.op==='timeRestore'?4:1):null;
+  let ctx;
   try{
+   ctx=await context(root,folder,s,task);
    const result=await ctx.action(b,live.get(scope));
    if(['timeArm','timeSettings','timeMove'].includes(b.op)){
     stopTime(scope);
@@ -407,24 +466,74 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
     if(opts.auto||opts.history){
      const job={id:s.id,key:Buffer.from(s.key),background:opts.background,watch:[],queue:new Set(),issue:''};
      live.set(scope,job);
-     const tick=async(full=false)=>{
+     job.history=opts.history;
+     let first=true;
+     const tick=async(full=false,source)=>{
       if(live.get(scope)!==job)return;
+      let task;
       try{
        const done=await exclusive(async()=>{
+        task=start(scope,first?'首次检查':source);
         ok((await readJson(loc.pin))?.id===loc.device.id&&(await readJson(loc.local))?.id===loc.device.id);
-        const c=await context(root,folder,job);
+        const c=await context(root,folder,job,task);
         const queue=job.queue;job.queue=new Set();
-        try{await c.capture({periodic:full,only:full?null:queue});job.issue='';}finally{c.dispose();}
+        try{
+         await c.capture({periodic:full,only:full?null:queue});
+         job.issue='';job.retries=0;
+         trace(scope).checked=c.db.checked;
+         finish(scope,task,c.db);first=false;
+        }finally{c.dispose();}
        });
-       if(!done)schedule(true,2000);
-      }catch{job.issue='上次自动保护失败，请检查设备身份、目录或空间并手动补录';}
+       if(!done)schedule(true,450,source);
+      }catch{
+       finish(scope,task,null,true);
+       job.issue='自动保护失败，请检查设备身份、目录或空间';
+       if(++job.retries<=2)schedule(true,1500,'复查');
+      }
      };
-     function schedule(full,delay){
+     function schedule(full,delay,source='文件监听'){
       if(live.get(scope)!==job)return;
       job.full=job.full||full;
+      if(!job.source||source==='定时检查')job.source=source;
       if(job.wake)return;
-      job.wake=setTimeout(()=>{job.wake=null;const all=job.full;job.full=false;void tick(all);},delay);
+      job.wake=setTimeout(()=>{
+       job.wake=null;const all=job.full,reason=job.source;job.full=false;job.source='';
+       void tick(all,reason);
+      },delay);
       job.wake.unref();
+     }
+     job.retries=0;
+     // Handles atomic replacements, missing directories and missed recursive events.
+     // No directory names from the browser are trusted. Compare disk metadata only.
+     const chatKeys=opts.keys.filter(k=>defaults.includes(k));
+     let baseline=new Map(Object.entries(ctx.db.seen).filter(([r,v])=>!v.deleted&&chatKeys.includes(kind(r))).map(([r,v])=>[r,v.sig]));
+     async function probe(source){
+      if(live.get(scope)!==job||job.probing)return;
+      job.probing=true;
+      try{
+       const next=new Map();
+       for(const k of chatKeys)await walk(root,k,async rel=>{
+        try{next.set(rel,mark(await fs.lstat(await checked(root,rel))));}
+        catch(e){if(e.code!=='ENOENT')throw e;}
+       });
+       if(live.get(scope)!==job)return;
+       const delta=new Set([...next.keys(),...baseline.keys()]);
+       let changes=0;
+       for(const rel of delta)if(next.get(rel)!==baseline.get(rel)){job.queue.add(rel);changes++;}
+       baseline=next;
+       if(changes){log(scope,source+' · 发现变化 '+changes+' 项');schedule(false,70,source);}
+      }catch{log(scope,'复查未完成，已安排重试');schedule(true,900,'复查');}
+      finally{job.probing=false;}
+     }
+     job.hint=()=>{
+      if(job.pulse)return;
+      log(scope,'收到酒馆保存或编辑事件');
+      job.pulse=setTimeout(()=>{job.pulse=null;void probe('前端事件');},160);job.pulse.unref();
+      clearTimeout(job.follow);
+      job.follow=setTimeout(()=>void probe('前端事件'),1750);job.follow.unref();
+     };
+     if(job.history&&chatKeys.length){
+      job.safety=setInterval(()=>void probe('复查'),8000);job.safety.unref();
      }
      const watch=(file,prefix)=>{
       try{
@@ -433,8 +542,9 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
         const rel=prefix?prefix+'/'+String(name).split(path.sep).join('/'):String(name);
         if(!prefix&&rel!=='settings.json')return;
         if(prefix&&!permit(rel))return;
+        if(!job.queue.has(rel))log(scope,'收到文件变更事件');
         job.queue.add(rel);
-        schedule(false,700);
+        schedule(false,220);
        });
        handle.on('error',()=>{job.watchIssue='目录监听中断，将按周期检查';handle.close();});
        job.watch.push(handle);
@@ -447,12 +557,13 @@ export function timeAPI({encode,decode,checked,directory,stat,allowed,atomic,rea
       }
       if(opts.keys.some(k=>k.startsWith('@')))watch(root,'');
      }
-     job.clock=setInterval(()=>schedule(true,100),opts.minutes*60000);job.clock.unref();
+     job.clock=setInterval(()=>schedule(true,100,'定时检查'),opts.minutes*60000);job.clock.unref();
      schedule(true,500);
     }
    }
+   if(task){trace(scope).checked=ctx.db.checked;finish(scope,task,ctx.db);}
    return result;
-  }finally{ctx.dispose();}
+  }catch(e){finish(scope,task,null,true);throw e;}finally{ctx?.dispose();}
  }
  return {invoke,drop(scope,idle){if(!idle||!live.get(scope)?.background)stopTime(scope);}};
 }

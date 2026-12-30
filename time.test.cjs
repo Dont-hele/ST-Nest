@@ -82,6 +82,32 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  assert((await call('timeList',{query:'alpha'})).items.every(i=>i.deleted));
  await restore('file');assert.equal(live().mes,'original-secret');
  fs.linkSync=link;
+ for(const filter of ['favorite','locked']){
+  const rows=(await call('timeList',{filter})).items;
+  assert(rows.length&&rows.every(i=>i.pin&&!!i.favorite===(filter==='favorite')));
+ }
+ assert.equal((await request('progress',{token:'invalid',watch42:true})).code,403);
+ const status=async(hint=false)=>(await request('progress',{watch42:true,hint})).data.time;
+ const originalWatch=fs.watch;
+ fs.watch=()=>({on(){},close(){}});
+ try{await call('timeSettings',{opts:{...opts,history:true,background:true}});}
+ finally{fs.watch=originalWatch;}
+ await delay(1250);
+ const replace=text=>{write(chat+'.tmp',log(text));fs.renameSync(root+'/'+chat+'.tmp',root+'/'+chat);};
+ const verifyLatest=async text=>{
+  const row=(await call('timeList',{query:'alpha'})).items.find(i=>!i.favorite);
+  assert((await call('timeExport',{entry:row.id})).equals(Buffer.from(log(text))));
+  assert(!JSON.stringify(await status()).includes(text));
+ };
+ await status(true);await delay(450);replace('late-write-private');await delay(2200);
+ await verifyLatest('late-write-private');
+ replace('missed-event-private');await delay(8800);
+ await verifyLatest('missed-event-private');
+ assert((await status()).log.some(l=>l.event.includes('复查')));
+ await call('timeSettings',{opts});
+ write(chat,log('original-secret'));
+ console.log('PASS post-restore replacement, late event, missed watcher, privacy and split filters');
+
  assert((await call('timeExport',origin)).equals(Buffer.from(log('original-secret'))));
  await call('timeSettings',{opts:{...opts,keys:['@regex','@personas','@extensions','worlds']}});
  await call('timeCapture');

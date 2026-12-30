@@ -8,7 +8,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.4.1';
+const version='0.1.0-alpha.4.2';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -243,7 +243,7 @@ async function history(loc){
  }
  return items.sort((a,b)=>b.at.localeCompare(a.at));
 }
-import {stopAll} from './time.mjs';
+import {stopAll,signal,hint} from './time.mjs';
 export async function exit(){stopAll();}
 async function exclusive(fn){
  if(busy)return false;
@@ -264,7 +264,14 @@ export async function init(router){
    requireThat(req.user?.profile?.admin===true);
    const root=await fs.realpath(req.user.directories.root);
    requireThat(req.body?.token&&tickets.get(root)===req.body.token);
-   res.json(cryptoVault.progress(await location(root)));
+   const loc=await location(root);
+   const out=cryptoVault.progress(loc);
+   if(req.body?.watch42&&loc.device.state==='bound'&&req.body.id===loc.device.id&&
+     (req.secure||['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress))){
+    if(req.body.hint===true)hint(loc.scope);
+    return res.json({...out,time:signal(loc.scope)});
+   }
+   res.json(out);
   }catch{res.status(403).json({error:'请重新扫描'});}
  });
  for(const op of ['vault','scan','bind','scope','fingerprint','snapshot','verify']){
@@ -281,7 +288,7 @@ export async function init(router){
      const data=await scan(root);
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,version,protocol,time4:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,version,protocol,time4:true,time42:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));
@@ -290,7 +297,7 @@ export async function init(router){
     if(op==='vault'){
      requireThat(req.secure||['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress),'请通过本机或 HTTPS 使用加密仓库');
      const out=await cryptoVault.run(root,loc,b,res);
-     if(out!==null)res.json(out);
+     if(out!==null)res.json(['timeCapture','timeRestore','timeMove'].includes(b.op)?{...out,task42:signal(loc.scope).last}:out);
      return;
     }
     if(op==='scope'){
