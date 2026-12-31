@@ -123,7 +123,9 @@ export function migration({root,base:app,db,ok,valid,kind,permit,fields,current,
   if(!override&&trigger!=='manual'&&!opts[trigger])return;
   const keys=keysOf(override||(opts.follow?(db.opts.auto?db.opts.backup:db.opts.keys):opts.keys));
   await prepare();
+  if(task)Object.assign(task,{stage:2,transfer:true,label:'记录',noCancel:true,done:0,total:0});
   const files=await inventory(keys,true);
+  if(task)await task.seal(3);
   ok(files.length||db.beacons?.length,'未找到可迁徙文件，请先核对所选范围');
   const stamp=fingerprint(files);
   ok(stamp===fingerprint(await inventory(keys)),'记录期间内容发生变化，请重试');
@@ -226,6 +228,7 @@ export function migration({root,base:app,db,ok,valid,kind,permit,fields,current,
    ok(h===(before?.hash||null)||h===(after?.hash||null),'回退时检测到新编辑，保留现场');
    if(before)for await(const part of blocks(before))void part;
   }
+  if(task?.transfer)await task.seal();
   const scripts=[];u.pending=true;await save();
   for(const {rel,before,after} of [...u.rows].reverse()){
    const h=(await fromDisk(rel,null,null,false))?.hash||null;
@@ -313,7 +316,7 @@ export function migration({root,base:app,db,ok,valid,kind,permit,fields,current,
   ok(changes.every(c=>c.type!=='冲突'||['source','local'].includes(b.resolutions?.[c.rel]||b.resolve)),'请选择冲突处理方式');
   await prepare();
   const rows=[];
-  if(task)Object.assign(task,{transfer:true,direction:'receive',stage:2,done:0,received:0,reused:0,pausedMs:0,downloadAt:Date.now(),total:work.reduce((n,c)=>n+(src.get(c.rel)?.size||0),0)});
+  if(task)Object.assign(task,{mode:b.automatic?'自动增量':b.mode==='mirror'?'初始化覆盖':b.mode==='increment'?'增量同步':'保留本机独有项',transfer:true,direction:'receive',stage:2,done:0,received:0,reused:0,pausedMs:0,downloadAt:Date.now(),total:work.reduce((n,c)=>n+(src.get(c.rel)?.size||0),0)});
   try{
   await download.prepare?.(work.map(c=>src.get(c.rel)).filter(Boolean),dst);
   for(const {rel} of work){
@@ -338,8 +341,7 @@ export function migration({root,base:app,db,ok,valid,kind,permit,fields,current,
   }finally{await download.close?.();}
   // All fetched objects must be durable before exiting the pausable phase.
   // From here on the fence, rollback record and writes proceed as one unit.
-  await task?.checkpoint?.();
-  if(task){task.transfer=false;task.stage=4;}
+  await task?.seal();
   await space(root,rows.reduce((n,r)=>n+(r.after?.size||0),0));
   if(library)await library.fence();
   ok(fingerprint(live)===fingerprint(await inventory(keys,false,library?.include)),'下载期间目标发生变化');

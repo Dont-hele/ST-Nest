@@ -1,7 +1,7 @@
 import {shelf} from './library.mjs';
 import {alignBatch,pack,uniqueSource,key as identity,logical} from './qiyu.mjs';
 import {relay} from './relay.mjs';
-import {readWindow,receiveObject,retryTransfer,transferMap,parallelism,driveAPI,validId,digest,shutdown} from './drive.mjs';
+import {pausable,readWindow,receiveObject,retryTransfer,transferMap,parallelism,driveAPI,validId,digest,shutdown} from './drive.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -35,11 +35,12 @@ const pending=j=>[
  ...items(j.db).filter(i=>!j.acks.has(stamp(i,j.db))),
  ...(j.db.beacons||[]).filter(p=>!j.acks.has('point:'+p.id)).map(p=>({rel:'航标 · '+(p.name||'自动'),at:p.at,size:p.files.reduce((n,i)=>n+i.size,0)}))
 ];
+export function background(scope){return jobs.get(scope)?.transferTask;}
 export function status(scope){
  const j=jobs.get(scope);
  if(!j)return {enabled:false};
  const q=pending(j);
- return {enabled:true,...metrics(j),devices:j.devices,mode:j.cfg.mode,policy:j.cfg.policy,days:j.cfg.days,minutes:j.cfg.minutes,active:j.active,done:j.done,total:j.total,error:j.error,at:j.at,pending:q.length,bytes:q.reduce((n,i)=>n+i.size,0),approval:j.approval||0};
+ return {enabled:true,transferTask:j.transferTask,...metrics(j),devices:j.devices,mode:j.cfg.mode,policy:j.cfg.policy,days:j.cfg.days,minutes:j.cfg.minutes,active:j.active,done:j.done,total:j.total,error:j.error,at:j.at,pending:q.length,bytes:q.reduce((n,i)=>n+i.size,0),approval:j.approval||0};
 }
 export function stop(scope){
  const j=jobs.get(scope);
@@ -136,6 +137,12 @@ export function cloudAPI(deps){
  }
  async function run(j,confirm=false,task){
   if(j.active||j.closed||j.cfg.hold)return;
+  if(!task){
+   task=j.transferTask=pausable({id:crypto.randomUUID(),source:'云端备份',started:now(),transfer:true,
+    stage:2,direction:'send',noCancel:true,done:0,total:0},ok,()=>{
+     alive(j);if(j.cfg.hold)throw Error('paused');
+    });
+  }
   j.retry=0;
   Object.assign(j,{started:0,sent:0,reused:0,reusedBytes:0,planned:0,phase:'scan'});
   j.active=true;j.done=j.total=0;j.error='';j.approval=0;
@@ -143,13 +150,17 @@ export function cloudAPI(deps){
    const {cfg,loc}=j;
    if((await readJson(loc.pin))?.id!==j.device.id||(await readJson(loc.local))?.id!==j.device.id)throw Error('binding');
    const d=await drive.connect(loc,cfg.account);alive(j);
+   await task.checkpoint();
    const name='Nest5-'+j.id+'-'+j.device.id;
    const all=await list(d),folders=all.filter(x=>x.name===name);
    j.devices=all.filter(x=>x.name.startsWith('Nest5-'+j.id+'-')&&x.name!==name).map(x=>x.name.slice(-36));
    ok(folders.length<2&&(!j.remote||folders[0]?.id===j.remote));
+   await task.checkpoint();
    const folder=folders[0]||{name,id:await d.folder(name)};
    alive(j);
+   await task.checkpoint();
    const files=await d.list(folder.id);
+   await task.checkpoint();
    const x=files.some(f=>f.name===title)?await index(d,folder,j.key,files):null;
    ok(x||!j.remote);
    const old=x?.meta||{items:[],refs:{},expired:[]};
@@ -234,7 +245,7 @@ export function cloudAPI(deps){
       const group=packs[cursor++],buffers=[],slices=[];
       let offset=0;
       for(const part of group.parts){
-       checkpoint();if(failure)return;
+       await task.checkpoint();checkpoint();if(failure)return;
        const raw=await readBlock(part),sha=digest(raw);
        if(refs[part]&&refs[part].sha!==sha)throw Error('integrity');
        slices.push({part,offset,length:raw.length,sha});offset+=raw.length;buffers.push(raw);
@@ -247,7 +258,7 @@ export function cloudAPI(deps){
       checkpoint();if(failure)return;
       const meta=reuse?found:await retryTransfer(task,async()=>{
        checkpoint();
-       return d.put(folder.id,filename,bytes,found?.id);
+       return d.put(folder.id,filename,bytes,found?.id,task);
       });
       if(!validId(meta.id)||meta.sha256Checksum!==hash)throw Error('integrity');
       if(reuse){j.reused+=slices.length;j.reusedBytes+=bytes.length;}else j.sent+=bytes.length;
@@ -285,7 +296,7 @@ export function cloudAPI(deps){
   }catch(e){
    if(task?.cancelled)throw e;
    if(e.message==='paused'||j.closed)return;j.error=err(e);j.first||=now();j.retry=now()+Math.min(600000,15000*2**Math.min(j.attempts++,6));}
-  finally{j.active=false;j.phase='idle';}
+  finally{delete j.transferTask;j.active=false;j.phase='idle';}
  }
  async function action(loc,folder,s,ctx,b,env,gate){
   const scope=loc.scope,j=jobs.get(scope);
@@ -327,7 +338,7 @@ export function cloudAPI(deps){
      }
      const candidates=items.filter(a=>a.scope!=='后端'&&b.share?.some(t=>t.key===identity(a)&&a.code===t.code));
      const ready=new Map();
-     if(task)Object.assign(task,{stage:2,transfer:true,direction:'send',unit:'items',done:0,total:candidates.length,sent:0,reused:0,uploadAt:now()});
+     if(task)Object.assign(task,{stage:2,transfer:true,label:null,noCancel:false,direction:'send',unit:'items',done:0,total:candidates.length,sent:0,reused:0,uploadAt:now()});
      if(candidates.length){
       ok(b.confirmCode===true,'请确认扩展代码直传');
       await fence();
@@ -357,7 +368,7 @@ export function cloudAPI(deps){
       const raw=encode(j.key,await pack(ctx,a),'qiyu/'+local.folder+'/'+key+'/'+code);
       const sha=digest(raw),name='bundle77-'+tag+'-'+proofFor([tag,sha]);
       await task?.checkpoint();
-      const file=await retryTransfer(task,()=>d.put(local.folder,name,raw));
+      const file=await retryTransfer(task,()=>d.put(local.folder,name,raw,undefined,task));
       ok(validId(file.id)&&file.sha256Checksum===sha,'代码包上传校验失败');
       if(task){task.done++;task.sent+=raw.length;}
       return {key,code,id:file.id};

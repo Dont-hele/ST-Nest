@@ -1,6 +1,6 @@
 import {addonHash,limitDetails} from './fingerprint.mjs';
 import {inspectGit,classify} from './feathers.mjs';
-import {status as driveState,closeCloud} from './cloud.mjs';
+import {background,status as driveState,closeCloud} from './cloud.mjs';
 import {parallelism} from './drive.mjs';
 import {vaultAPI} from './vault.mjs';
 import fs from 'node:fs/promises';
@@ -12,7 +12,7 @@ export const info={id:'nest',name:'归巢 · Nest',description:'候鸟环境调�
 const base=fileURLToPath(new URL('../../',import.meta.url));
 // Keep the legacy scan tag for Alpha 3 / 3.1 clients with strict equality checks.
 const release='0.1.0-alpha.3';
-const version='0.1.0-alpha.7.7';
+const version='0.1.0-alpha.7.8';
 const protocol=3;
 const clean=s=>typeof s==='string'?s.replace(/[\x00-\x1f]/g,' ').slice(0,100):'';
 async function metadata(dir,file){
@@ -153,7 +153,7 @@ async function safeFolder(input,create=false){
  }
  return p;
 }
-async function manifest(dir){
+async function manifest(dir,task){
  const files=[];
  async function walk(p){
   for(const name of (await fs.readdir(p)).sort()){
@@ -161,7 +161,7 @@ async function manifest(dir){
    if(s.isDirectory())await walk(f);
    else{
     requireThat(s.isFile()&&s.nlink===1,'发现特殊文件，请手动检查');
-    files.push([path.relative(dir,f),s.size,await digest(f)]);
+    files.push([path.relative(dir,f),s.size,await digest(f,task)]);
    }
   }
  }
@@ -184,11 +184,37 @@ async function relocate(root,loc,b){
  for(const dir of [vault,root,base,path.dirname(pointer)])requireThat(!inside(dir,dest)&&!inside(dest,dir),'不可与酒馆或原存储目录重叠');
  await safeFolder(b.target,true);
  requireThat(!await stat(dest),'目标已有同名目录');
- const sum=await manifest(vault);
+ return localJob(scope,'迁移存储目录',requireThat,false,async task=>{
+ task.label='核对';const sum=await manifest(vault,task);
+ async function copy(src,to){
+  for(const name of await fs.readdir(src)){
+   await task.checkpoint();
+   const file=path.join(src,name),out=path.join(to,name),s=await stat(file);
+   if(s.isDirectory()){
+    await fs.mkdir(out,{mode:0o700});
+    await copy(file,out);
+   }else{
+    requireThat(s.isFile()&&s.nlink===1);
+    await pipeline(createReadStream(file),meter(task),createWriteStream(out,{flags:'wx',mode:0o600}));
+   }
+  }
+ }
  await fs.mkdir(dest,{mode:0o700});
- for(const name of await fs.readdir(vault))await fs.cp(path.join(vault,name),path.join(dest,name),{recursive:true,force:false,errorOnExist:true});
- requireThat(await manifest(dest)===sum&&await manifest(vault)===sum,'校验失败，保留原位置');
+ task.label='复制';task.total=task.done;task.done=0;
+ await copy(vault,dest);
+ task.label='复核';task.total*=2;task.done=0;
+ requireThat(await manifest(dest,task)===sum&&await manifest(vault,task)===sum,'校验失败，保留原位置');
+ await task.seal();
  await atomic(pointer,{dir:dest,old:vault,sum});return {dir:dest};
+ });
+}
+function meter(task,sha){
+ return async function* (source){
+  for await(const part of source){
+   await task.checkpoint();
+   sha?.update(part);task.done+=part.length;yield part;
+  }
+ };
 }
 async function location(root,create=false){
  const home=await fs.realpath(os.homedir());
@@ -237,9 +263,12 @@ async function checked(root,rel){
  }
  return target;
 }
-async function digest(file){
+async function digest(file,task){
  const h=createHash('sha256');
- for await(const chunk of createReadStream(file))h.update(chunk);
+ for await(const chunk of createReadStream(file)){
+  if(task){await task.checkpoint();task.done+=chunk.length;}
+  h.update(chunk);
+ }
  return h.digest('hex');
 }
 async function inspect(root,keys){
@@ -254,18 +283,19 @@ async function inspect(root,keys){
  }
  return {files:files.length,bytes,repeated,extra,fingerprint:hash(JSON.stringify(files.map(f=>[f.rel,f.sha])))};
 }
-async function verify(dir,expected){
+async function verify(dir,expected,task){
  const raw=await readJson(path.join(dir,'manifest.json'),128*1024*1024);
  requireThat(raw&&raw.id===expected&&Array.isArray(raw.files)&&raw.files.length>0&&raw.files.length<=500000,'快照清单不完整');
  const {checksum,...body}=raw;
  requireThat(hash(JSON.stringify(body))===checksum,'快照清单校验失败');
+ if(task)Object.assign(task,{label:'复核',total:raw.bytes,done:0});
  for(const f of raw.files){
   const p=await checked(dir,'data/'+f.rel);
-  requireThat((await fs.stat(p)).size===f.size&&await digest(p)===f.sha,'校验失败，快照内容已改变');
+  requireThat((await fs.stat(p)).size===f.size&&await digest(p,task)===f.sha,'校验失败，快照内容已改变');
  }
  return {id:expected,at:raw.at,count:raw.files.length,bytes:raw.bytes};
 }
-async function snapshot(root,loc,b){
+async function snapshot(root,loc,b,task){
  const {vault,device}=loc;
  requireThat(device.state==='bound'&&b.id===device.id,'请先登记本机');
  const files=await list(root,b.keys);
@@ -276,18 +306,19 @@ async function snapshot(root,loc,b){
  const id=randomUUID(),temp=path.join(vault,'.partial-'+id),out=path.join(vault,id);
  await fs.mkdir(temp,{mode:0o700});
  try{
+  task.total=bytes;task.label='复制';
   const records=[];
   for(const f of files){
    const src=await checked(root,f.rel),dest=path.join(temp,'data',f.rel);
    await fs.mkdir(path.dirname(dest),{recursive:true,mode:0o700});
    const sha=createHash('sha256'),stream=createReadStream(src);
-   stream.on('data',chunk=>sha.update(chunk));
-   await pipeline(stream,createWriteStream(dest,{flags:'wx',mode:0o600}));
+   await pipeline(stream,meter(task,sha),createWriteStream(dest,{flags:'wx',mode:0o600}));
    records.push({...f,sha:sha.digest('hex')});
   }
   const manifest={id,at:new Date().toISOString(),bytes,files:records};
   await atomic(path.join(temp,'manifest.json'),{...manifest,checksum:hash(JSON.stringify(manifest))});
-  const summary=await verify(temp,id);
+  const summary=await verify(temp,id,task);
+  await task.seal();
   requireThat(JSON.stringify(files)===JSON.stringify(await list(root,b.keys)),'源数据发生变化，请空闲时重试');
   requireThat(!(await stat(out)),'目标快照已存在');
   await fs.rename(temp,out);
@@ -305,7 +336,7 @@ async function history(loc){
  }
  return items.sort((a,b)=>b.at.localeCompare(a.at));
 }
-import {stopAll,signal,hint} from './time.mjs';
+import {localJob,stopAll,signal,hint} from './time.mjs';
 export async function exit(){stopAll();closeCloud();}
 async function exclusive(fn){
  if(busy||chunkWorkers)return false;
@@ -359,16 +390,21 @@ export async function init(router){
    if(req.body?.watch42&&loc.device.state==='bound'&&req.body.id===loc.device.id&&
      (req.secure||['::ffff:127.0.0.1','::1','127.0.0.1'].includes(req.socket?.remoteAddress))){
     const {shelfControl,taskId}=req.body;
+    const active=signal(loc.scope).active,cloud=background(loc.scope);
+    const authorized=t=>t?.deviceOnly||cryptoVault.valid(loc.scope,req.body);
     if(shelfControl){
-     const t=signal(loc.scope).active;
-     requireThat(cryptoVault.valid(loc.scope,req.body)&&t?.id===taskId&&t?.transfer===true&&t.stage===2&&!t.cancelled);
+     const t=cloud?.id===taskId?cloud:active;
+     requireThat(t&&authorized(t)&&t.id===taskId&&t?.transfer===true&&t.stage===2&&!t.cancelled);
      requireThat(['pause','resume','cancel'].includes(shelfControl));
-     if(shelfControl==='cancel')t.cancelled=true;
+     if(shelfControl==='cancel'){requireThat(!t.noCancel);t.cancelled=true;}
      else if(shelfControl==='pause')t.pausedAt||=Date.now();
      else if(t.pausedAt){t.pausedMs+=Date.now()-t.pausedAt;t.pausedAt=0;}
     }
-    const active=signal(loc.scope).active;
-    if(active?.pausedAt&&req.body.keepPause===active.id&&cryptoVault.valid(loc.scope,req.body))active.keepAlive();
+    if(req.body.keepUpload||req.body.keepExport||[active,cloud].some(t=>t?.pausedAt&&
+     [req.body.keepPause,req.body.keepCloud].includes(t.id)))cryptoVault.keep(loc.scope,req.body);
+    for(const task of [active,cloud]){
+     if(task?.pausedAt&&[req.body.keepPause,req.body.keepCloud].includes(task.id)&&authorized(task))task.keepAlive();
+    }
     if(req.body.hint===true)hint(loc.scope);
     return res.json({...out,time:signal(loc.scope),cloud:driveState(loc.scope)});
    }
@@ -391,7 +427,7 @@ export async function init(router){
      const data=await scan(root);envs.set(root,{host:data.host,addons:data.addons});
      for(const f of data.folders)f.selectable=allowed(f.key)&&!f.blocked;
      const token=randomUUID();tickets.set(root,token);
-     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha77:true,alpha76:true,alpha75:true,alpha74:true,alpha73:true,alpha72:true,alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
+     return res.json({...data,addons:data.addons.map(({entries,...addon})=>addon),alpha78:true,alpha77:true,alpha76:true,alpha75:true,alpha74:true,alpha73:true,alpha72:true,alpha7:true,alpha63:true,version,protocol,time4:true,time42:true,cloud5:true,cloud52:true,alpha6:true,alpha62:true,device:loc.device,history:await history(loc),scope:loc.scope,token});
     }
     requireThat(typeof b.token==='string'&&tickets.get(root)===b.token,'页面已过期，请重新扫描');
     if(op==='bind')return res.json(await bind(root,b));
@@ -424,9 +460,9 @@ export async function init(router){
      await atomic(loc.local,{id:b.id,name:loc.device.name,keys:b.keys,saved:true});
      return res.json({ok:true});
     }
-    if(op==='snapshot')return res.json(await snapshot(root,loc,b));
+    if(op==='snapshot')return res.json(await localJob(loc.scope,'明文快照',requireThat,false,t=>snapshot(root,loc,b,t)));
     requireThat(uuid(b.snapshot));
-    return res.json(await verify(await directory(loc.vault,b.snapshot),b.snapshot));
+    return res.json(await localJob(loc.scope,'复核快照',requireThat,false,async t=>verify(await directory(loc.vault,b.snapshot),b.snapshot,t)));
    }catch(e){if(res.headersSent)return res.destroy();res.status(400).json({error:e instanceof Notice?e.message:'操作未完成，请检查文件、权限和可用空间'});}
    finally{if(chunk)chunkWorkers--;else busy=false;}
   });

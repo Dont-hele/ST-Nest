@@ -110,7 +110,7 @@ export class Drive{
   for await(const b of r.body){length+=b.length;if(length>max)throw Error('size');chunks.push(b);}
   return Buffer.concat(chunks);
  }
- async put(parent,name,bytes,id){
+ async put(parent,name,bytes,id,task){
   if(!validId(parent)||id&&!validId(id))throw Error('id');
   const url='https://www.googleapis.com/upload/drive/v3/files'+(id?'/'+id:'')+'?uploadType=resumable&fields='+fields;
   const init=await this.request(url,{method:id?'PATCH':'POST',headers:{'Content-Type':'application/json','X-Upload-Content-Length':String(bytes.length),'X-Upload-Content-Type':'application/octet-stream'},body:JSON.stringify(id?{name}:{name,parents:[parent]})});
@@ -118,10 +118,11 @@ export class Drive{
   if(!session?.startsWith('https://www.googleapis.com/upload/drive/v3/'))throw Error('session');
   let at=0,stalls=0;
   while(at<bytes.length){
+   await task?.checkpoint();
    const end=Math.min(bytes.length,at+1024*1024);
    let r;
    try{r=await this.request(session,{method:'PUT',body:bytes.subarray(at,end),headers:{'Content-Range':'bytes '+at+'-'+(end-1)+'/'+bytes.length}});}
-   catch{r=await this.request(session,{method:'PUT',body:Buffer.alloc(0),headers:{'Content-Range':'bytes */'+bytes.length}});}
+   catch{await task?.checkpoint();r=await this.request(session,{method:'PUT',body:Buffer.alloc(0),headers:{'Content-Range':'bytes */'+bytes.length}});}
    if(r.status!==308){
     const meta=await r.json();
     if(!validId(meta.id)||meta.sha256Checksum!==digest(bytes))throw Error('integrity');
@@ -289,4 +290,30 @@ export function readWindow(d,refs,task,legacyCheck){
   },
   async close(){ended=true;await Promise.all(pending.values());recent.clear();pending.clear();}
  };
+}
+
+// The progress route serializes counters only. Never put paths, session
+// handles or callbacks in the enumerable part of a task.
+export function pausable(task,validate,alive=()=>{}){
+ let seen=0;
+ task.pausedMs=0;
+ async function checkpoint(){
+  while(task.pausedAt&&!task.cancelled){
+   alive();
+   validate(Date.now()-Math.max(task.pausedAt,seen)<600000,'暂停后页面已离线超过 10 分钟，请重新打开原任务续传');
+   await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  alive();
+  validate(!task.cancelled,'已取消传输，未提交的内容不会发布');
+ }
+ Object.defineProperties(task,{
+  keepAlive:{value:()=>{seen=Date.now();}},
+  checkpoint:{value:checkpoint},
+  seal:{value:async(stage=4)=>{
+   do{await checkpoint();}while(task.pausedAt&&!task.cancelled);
+   validate(!task.cancelled,'已取消传输');
+   task.transfer=false;task.stage=stage;
+  }}
+ });
+ return task;
 }

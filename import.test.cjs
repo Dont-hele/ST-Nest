@@ -15,9 +15,12 @@ async function start(){
  return tmp+'/.migratory-nest/'+scan.scope;
 }
 async function request(route,body={},status=200){
- const res={code:200,set(){},json(v){this.data=v;},status(c){this.code=c;return this;}};
+ const chunks=[];
+ const res=Object.assign(new (require('node:stream').Writable)({
+  write(data,encoding,next){chunks.push(data);next();}
+ }),{code:200,set(){},type(){},json(v){this.data=v;},status(c){this.code=c;return this;}});
  await routes['/'+route]({socket:{remoteAddress:'127.0.0.1'},user:{profile:{admin:true},directories:{root}},body:{...auth,...body}},res);
- assert.equal(res.code,status,body.op+' '+res.data?.error);return res.data;
+ assert.equal(res.code,status,body.op+' '+res.data?.error);return res.data??Buffer.concat(chunks);
 }
 (async()=>{
  fs.mkdirSync(plugin,{recursive:true});
@@ -27,13 +30,31 @@ async function request(route,body={},status=200){
  fs.mkdirSync(root+'/chats/fixture',{recursive:true});
  const source=Buffer.from(JSON.stringify({name:'test',mes:crypto.randomBytes(step*3).toString('base64')})+'\n');
  fs.writeFileSync(root+'/chats/fixture/x.jsonl',source);
+ require('./pause-probe.cjs')(plugin,request);
  const vault=await start(),top=vault+'/encrypted',password='import-fixture-test';
  const api=(op,params={},status)=>request('vault',{op,...params},status);
  const v=await api('new',{password,name:'test'});
  auth.handle=v.handle;auth.box=v.id;
  const archive=(await api('save',{keys:['chats'],bytes:source.length,count:1})).items[0].id;
+ const snap=await request('snapshot',{keys:['chats'],bytes:source.length,count:1});
+ assert.equal((await request('verify',{snapshot:snap.id})).bytes,source.length);
+ assert.equal((await api('check',{archive})).bytes,source.length);
+ const chat='chats/fixture/x.jsonl';
+ assert.equal((await api('archiveChats',{archive})).chats[0].rel,chat);
+ const entry=(await api('archiveHistory',{archive,rel:chat})).id;
+ assert(entry);assert((await api('timeExport',{entry})).equals(source));
+ const plain=await api('decrypt',{archive});
+ assert(fs.readFileSync(vault+'/'+plain.id+'/data/'+chat).equals(source));
+ const manifest=await api('exportInfo',{archive});
  const {name}=await api('disk',{archive});
  const raw=fs.readFileSync(top+'/'+v.id+'/exports/'+name);
+ const download=await Promise.all(manifest.sums.map(async(sum,index)=>{
+  const part=Buffer.from((await api('exportPiece',{archive,index,tag:manifest.tag})).data,'base64');
+  assert.equal(sha(part),sum);return part;
+ }));
+ assert(Buffer.concat(download).equals(raw));
+ assert((await api('export',{archive})).equals(raw));
+ await api('exportPiece',{archive,index:0,tag:'stale'},400);
  const args={parallel:true,size:raw.length,fileKey:sha(raw)},indexes=Array.from({length:Math.ceil(raw.length/step)},(_,i)=>i);
  assert(indexes.length>=3);
  const send=(upload,i,bad=false,status=200)=>{

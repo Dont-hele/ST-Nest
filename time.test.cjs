@@ -12,6 +12,9 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  fs.mkdirSync(plugin,{recursive:true});
  for(const file of ['library.mjs','qiyu.mjs','guardian.mjs','relay.mjs','fingerprint.mjs','feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
  fs.writeFileSync(app+'/package.json',JSON.stringify({version:process.env.ST_TEST_VERSION||'1.19.0'}));
+ require('./pause-probe.cjs')(plugin,async(route,body,expected=200)=>{
+  const res=await request(route,body);assert.equal(res.code,expected);return res.data;
+ });
  const routes={};const nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
  await nest.init({post:(route,fn)=>routes[route]=fn});
  const auth={};

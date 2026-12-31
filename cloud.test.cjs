@@ -12,6 +12,9 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  fs.mkdirSync(plugin,{recursive:true});
  for(const file of ['library.mjs','qiyu.mjs','guardian.mjs','relay.mjs','fingerprint.mjs','feathers.mjs','migration.mjs','index.mjs','cloud.mjs','drive.mjs','time.mjs','vault.mjs','package.json'])fs.copyFileSync(path.join(__dirname,file),plugin+'/'+file);
  fs.writeFileSync(app+'/package.json',JSON.stringify({version:process.env.ST_TEST_VERSION||'1.19.0'}));
+ require('./pause-probe.cjs')(plugin,async(route,body,expected=200)=>{
+  const res=await request(route,body);assert.equal(res.code,expected);return res.data;
+ });
  const routes={};let nest=await import(require('node:url').pathToFileURL(plugin+'/index.mjs'));
  await nest.init({post:(route,fn)=>routes[route]=fn});
  const auth={};let activeRoot=root;
@@ -70,6 +73,42 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
  const password='test-pass-cloud-123';
  const v=await call('new',{name:'private-name',password,remember:true});
  auth.box=v.id;auth.handle=v.handle;
+ if(process.env.NEST_AUTO){
+  // Run the actual timer callback without waiting a full minute.
+  const {opts}=await call('timeStatus');
+  let tick;
+  const interval=global.setInterval;
+  global.setInterval=(fn,ms,...args)=>{
+   if(ms===60000)tick=fn;
+   return interval(fn,ms,...args);
+  };
+  try{await call('timeSettings',{opts:{...opts,auto:true,minutes:1}});}
+  finally{global.setInterval=interval;}
+  await delay(1500);
+  write(chat,log('new-after-timer'));
+  const real=Date.now;
+  Date.now=()=>real()+61000;
+  try{
+   tick();
+   await delay(1250);
+   const row=(await call('timeList')).items.find(x=>x.rel===chat);
+   assert.equal(row.reason,'自动备份');
+   assert((await call('timeExport',{entry:row.id})).equals(Buffer.from(log('new-after-timer'))));
+  }finally{Date.now=real;}
+  await call('cloudSettings',{enabled:true,mode:'instant',policy:'keep',minutes:1,days:30});
+  let status;
+  for(let n=0;n<200;n++){
+   status=await call('driveStatus');
+   if(!status.active&&status.at&&!status.pending)break;
+   await delay(50);
+  }
+  assert(status.at&&!status.pending&&!status.error);
+  const index=[...files.values()].find(x=>x.name==='index.nest5');
+  assert(index&&digest(index.raw)===index.sha256Checksum);
+  assert(!index.raw.includes('new-after-timer'));
+  await nest.exit();global.fetch=localFetch;
+  console.log('PASS scheduled capture and autonomous cloud push with verified encrypted index');return;
+ }
  // A migration from an interrupted Alpha 5 upload. All files are synthetic.
  if(process.env.NEST_SCALE_TEST==='1'){
   for(let i=0;i<2384;i++)write('chats/sample/'+i+'.jsonl',log('entry '+i));

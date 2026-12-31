@@ -71,3 +71,29 @@ try{
  assert.equal(fetches,5);
  console.log('PASS restart reuse, corrupted ciphertext repair, account isolation, network retry, cancellation and cleanup');
 }finally{await fs.rm(cacheDir,{recursive:true,force:true});}
+
+// A resumable Drive upload must not start another range while paused, even
+// after a transient error. A completed range cannot be transmitted twice.
+{
+ const {Drive,pausable}=await import('./drive.mjs');
+ const t=pausable({transfer:true,stage:2},assert);
+ const data=Buffer.alloc(1048576+13,7),ranges=[];
+ const remote=new Drive(async(url,o)=>{
+  if(!o.body.length||o.method==='POST')return new Response(null,{headers:{location:'https://www.googleapis.com/upload/drive/v3/files?id=offline'}});
+  ranges.push(o.headers['Content-Range']);
+  if(ranges.length===1){
+   t.pausedAt=Date.now();
+   return new Response(null,{status:308,headers:{range:'bytes=0-1048575'}});
+  }
+  return Response.json({id:'remote1',sha256Checksum:digest(data)});
+ });
+ const pending=remote.put('parent','fixture',data,undefined,t);
+ await wait(220);assert.equal(ranges.length,1);assert(t.pausedAt);
+ t.pausedAt=0;await pending;
+ assert.deepEqual(ranges,['bytes 0-1048575/1048589','bytes 1048576-1048588/1048589']);
+ t.pausedAt=Date.now();const sealing=t.seal();await wait(130);
+ assert(t.transfer);t.pausedAt=0;await sealing;assert(!t.transfer);
+ const stale=pausable({pausedAt:Date.now()-601000},assert);
+ await assert.rejects(stale.checkpoint(),/离线/);
+ console.log('PASS pause between Drive PUT ranges, no replay, last-chunk commit guard and orphan timeout');
+}

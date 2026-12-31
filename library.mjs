@@ -211,7 +211,7 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   }
   const lanes=b.speed==='eco'?1:b.speed==='balanced'?4:parallelism;
   let batch=[],size=0,error;
-  if(task)Object.assign(task,{transfer:true,direction:'send',stage:2,done:0,total:files.reduce((n,x)=>n+x.size,0),sent:0,reused:0,uploadAt:Date.now(),pausedMs:0,lanes});
+  if(task)Object.assign(task,{transfer:true,label:null,noCancel:false,direction:'send',stage:2,done:0,total:files.reduce((n,x)=>n+x.size,0),sent:0,reused:0,uploadAt:Date.now(),pausedMs:0,lanes});
   async function checkpoint(){
    await task?.checkpoint?.();
    if(error)throw error;
@@ -229,7 +229,7 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
       if(found)return found;
      }
      await checkpoint();
-     return d.put(lib.uid,name,data);
+     return d.put(lib.uid,name,data,undefined,task);
     });
     ok(row.sha256Checksum===sha,'上传合包校验失败');
     if(task)task.sent+=data.length;
@@ -271,7 +271,7 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
    await flush();
   }finally{await Promise.all(active);}
   await checkpoint();
-  if(task){ok(task.done===task.total,'上传统计异常');task.transfer=false;task.stage=3;}
+  if(task){ok(task.done===task.total,'上传统计异常');await task.seal(3);}
   return results;
  }
  const item=a.files.find(f=>f.rel===b.rel);
@@ -284,8 +284,7 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   if(task)Object.assign(task,{transfer:true,direction:'receive',stage:2,received:0,reused:0,done:0,total:image?f.size:Math.min(f.size,1048576),pausedMs:0,downloadAt:Date.now()});
   const chunks=[];let n=0;
   for await(const raw of read(lib,f)){chunks.push(raw);n+=raw.length;if(task)task.done=Math.min(n,task.total);if(!image&&n>=1048576)break;}
-  await task?.checkpoint?.();
-  if(task){task.transfer=false;task.stage=3;}
+  await task?.seal(3);
   const raw=Buffer.concat(chunks);let text;
   if(image)text=card(raw)||'图片预览';
   else{
@@ -299,7 +298,9 @@ export async function shelf({d,loc,s,ctx,b,ok,encode,decode,derive,join}){
   ok(b.confirm&&!db.undo?.pending,'请先确认发布并处理未完成的回退');
   const rules=ruleSet(b.rules),keys=[...rules.keys()],include=r=>pick(rules.get(kind(r)),r);
   await ctx.commit();
+  if(ctx.task)Object.assign(ctx.task,{transfer:true,label:'读取',stage:2,noCancel:true});
   const files=await travel.inventory(keys,true,include);
+  await ctx.task?.checkpoint();
   ok(files.length,'所选范围为空，已暂停发布');
   const old=new Map(a.files.map(f=>[f.rel,f])),next=[];
   const prior=db.bases?.['shelf-'+id]||{};

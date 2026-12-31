@@ -50,6 +50,7 @@ export async function pack(ctx,a){
  const dir=await location(ctx,a),files=[];let size=0;
  async function walk(p,rel=[]){
   for(const n of await fs.readdir(p)){
+   await ctx.task?.checkpoint?.();
    if(skip(n))continue;
    ensure(part(n)&&!secret(n),'扩展含敏感或不兼容文件，已停止直传 '+a.id);
    const dest=path.join(p,n),st=await fs.lstat(dest),names=[...rel,n];
@@ -66,11 +67,12 @@ export async function pack(ctx,a){
  const raw=Buffer.from(JSON.stringify(files));ensure(raw.length<=72*1024*1024);
  return gzipSync(raw);
 }
-async function unpack(dir,bytes){
+async function unpack(dir,bytes,task){
  const rows=JSON.parse(gunzipSync(bytes,{maxOutputLength:72*1024*1024}));
  ensure(Array.isArray(rows)&&rows.length<=10000);
  const seen=new Set();let size=0;
  for(const [names,raw] of rows){
+  await task?.checkpoint?.();
   ensure(Array.isArray(names)&&names.length&&names.length<=32&&names.every(n=>part(n)&&!skip(n)&&!secret(n))&&typeof raw==='string');
   const id=fold(names.join('/'));ensure(!seen.has(id));seen.add(id);
   const p=path.join(dir,...names),buf=Buffer.from(raw,'base64');
@@ -138,7 +140,7 @@ export async function alignBatch(ctx,rows,read,fence,clone=cloneExact){
    const a=x.remote;
    if(x.method==='direct'){
     ensure(front(a.scope)&&x.bundle,'没有可校验的加密代码包 '+a.id);
-    await unpack(temp,await read(x));
+    await unpack(temp,await read(x),task);
    }else{
     try{await clone(temp,a);}catch{throw Error('无法获取指定分支和提交，请核对网络和仓库 '+a.id);}
    }

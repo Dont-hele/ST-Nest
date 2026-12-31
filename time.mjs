@@ -1,3 +1,4 @@
+import {pausable} from './drive.mjs';
 import {scriptRows} from './relay.mjs';
 import {migration,reserved} from './migration.mjs';
 import {extraPath,locationOf} from './library.mjs';
@@ -42,6 +43,13 @@ function start(scope,source,stage=1){
  const task={id:uid(),source,stage,started:stamp(),files:0,count:0,total:0,done:0};
  h.active=task;
  return task;
+}
+// Local jobs run under the same exclusive lock as history and relay.
+export async function localJob(scope,source,validate,unlocked,work){
+ const task=pausable(start(scope,source,2),validate);
+ Object.assign(task,{transfer:true,label:'处理',noCancel:true,deviceOnly:!unlocked});
+ try{return await work(task);}
+ finally{if(trace(scope).active===task)delete trace(scope).active;}
 }
 function finish(scope,task,db,failed=false){
  if(!task)return;
@@ -148,8 +156,11 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
   async function* blocks(item){
    const sum=crypto.createHash('sha256');let size=0;
    for(const id of item.parts){
+    if(task?.transfer)await task.checkpoint();
     const b=await unpack(id,await read(object(id),block+4096));
-    sum.update(b);size+=b.length;yield b;
+    sum.update(b);size+=b.length;
+    if(task?.accountRead)task.done+=b.length;
+    yield b;
    }
    ok(size===item.size&&sum.digest('hex')===item.hash,'内容校验失败 · '+item.rel);
   }
@@ -250,6 +261,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    }
    return {
     async push(b){
+     if(task?.transfer)await task.checkpoint();
      ok(b.length>0&&b.length<=block);
      sum.update(b);size+=b.length;
      if(chat){
@@ -401,14 +413,15 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
      }
     }else await walk(root,k,visit);
    }
-   if(task)task.stage=2;
+   if(task&&task.source!=='恢复')Object.assign(task,{stage:2,transfer:true,label:'处理',noCancel:true});
    for(const file of pending){
+    if(task?.transfer)await task.checkpoint();
     const priorDone=task?.done||0;
     try{await processFile(file);}
     catch(e){if(!e.badChat&&e.code!=='ENOENT')throw e;skipped++;}
     if(task){task.files++;task.done=priorDone+file.st.size;}
    }
-   if(task)task.stage=3;
+   if(task?.transfer)await task.seal(3);
    if(!skipped)for(const [rel,rec] of Object.entries(db.seen)){
     if(keys.has(kind(rel))&&(!only||checkpoint||only.has(rel))&&!observed.has(rel)&&!rec.deleted)
      rec.deleted=stamp();
@@ -487,7 +500,9 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    ok(!Object.hasOwn(fields,rel),'设置片段只能恢复到独立副本');
    const now=await current(rel);
    ok(signature(now)===b.expected,'预览后文件已变动，请重新比较');
+   Object.assign(task,{total:item.size,accountRead:true});
    let data=await material(item);
+   task.accountRead=false;
    if(chat){
     const old=parseChat(data);
     if(b.mode==='swipe'||b.mode==='message'){
@@ -525,8 +540,17 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    const tmp=path.join(dirNow,'.nest-'+uid()+'.tmp');
    try{
     const fd=await fs.open(tmp,'wx',0o600);
-    try{await fd.writeFile(data);await fd.sync();}finally{await fd.close();}
+    try{
+     Object.assign(task,{total:data.length,done:0,label:'暂存'});
+     for(let i=0;i<data.length;i+=block){
+      await task.checkpoint();
+      const part=data.subarray(i,i+block);
+      await fd.writeFile(part);task.done+=part.length;
+     }
+     await fd.sync();
+    }finally{await fd.close();}
     ok(sha(await fs.readFile(tmp))===sha(data));
+    await task.seal();
     // Final check and commit in one JS turn. External processes must still be idle.
     let check=root;
     for(const part of parent.split('/')){check=path.join(check,part);ok(sync.lstatSync(check).isDirectory());}
@@ -563,17 +587,20 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    const names=['catalog',...new Set([...db.items,...reserved(db)].flatMap(i=>i.parts.map(id=>id+'.obj')))];
    await destination(folder,input,true);
    try{
+    Object.assign(task,{unit:"items",total:names.length});
     for(const name of names){
+     await task.checkpoint();
      const src=await read(path.join(dir,name),64*MiB);
      reveal(src,name.split('.')[0]);
      await fs.writeFile(path.join(dest,name),src,{flag:'wx',mode:0o600});
-     ok((await fs.readFile(path.join(dest,name))).equals(src));
+     ok((await fs.readFile(path.join(dest,name))).equals(src));task.done++;
     }
+    await task.seal();
     await atomic(pointer,{path:seal(Buffer.from(input),'location').toString('base64')});
    }catch(e){await fs.rm(dest,{recursive:true,force:true});throw e;}
   }
   const travel=migration({root,base,db,ok,valid,kind,permit,fields,current,add,material,blocks,fromDisk,ingest,save,prepare,parseChat,env:()=>env(root),task,space});
-  async function action(b,job){
+  async function action(b,job,deliver){
    if(b.op==='timeShelfActive')return {id:db.activeShelf,joined:!!db.relay7};
    if(b.op==='timeRelayInfo'){
     const source=await readJson(path.join(root,'settings.json'),64*MiB);
@@ -616,7 +643,13 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
      try{await capture({only:new Set([item.rel])});}catch{result.recheck=true;}
      return result;
     }
-    if(b.op==='timeExport')return {name:path.basename(item.rel),data:await material(item)};
+    if(b.op==='timeExport'){
+     Object.assign(task,{total:item.size,accountRead:true});
+     const data=await material(item);
+     if(deliver)await deliver(data,task);
+     await task.seal();
+     return {name:path.basename(item.rel),data};
+    }
     if(b.op==='timePin'){ok(!item.favorite);item.pin=b.pin===true;}
     else if(b.op==='timeFavorite'){
      ok(defaults.includes(kind(item.rel)));
@@ -642,27 +675,17 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
     v.pin=true;v.fromDrive=true;v.favorite=!!i.favorite;await save();return {id:v.id};
    },action,capture,dispose:()=>master.fill(0)};
  }
- async function invoke(root,loc,folder,s,b){
+ async function invoke(root,loc,folder,s,b,deliver){
   const scope=loc.scope;
   const source=b.op==='cloudRelay'?({release:'交接设备',publish:'发布接力',pull:'接收接力',resolve:'接收接力',align:'齐羽扩展传输'})[b.cmd]:
    b.op==='cloudShelf'?({scan:'扫描资料库',publish:'发布资料库',plan:'比较资料库',apply:'迁移',copy:'复制文件',move:'移动文件',detach:'保存副本',preview:'预览文件'})[b.cmd]:
-   {cloudRecover:'找回历史',cloudPlan:'比较航标',timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
+   {cloudRecover:'找回历史',cloudPlan:'比较航标',timeBeaconCreate:'创建航标',timeRollback:'迁徙回退',cloudApply:'迁徙',timeExport:'导出历史',timeMove:'迁移',timeCapture:'手动保护',timeRestore:'恢复'}[b.op];
   const task=source?start(scope,source,b.op==='timeRestore'?4:1):null;
   if(task){
-   task.pausedMs=0;
-   let lastSeen=0;
-   // The progress route exposes counters only, never vault paths, keys or closures.
-   Object.defineProperties(task,{
-    cacheDir:{value:folder},
-    keepAlive:{value:()=>{lastSeen=stamp();}},
-    checkpoint:{value:async()=>{
-     while(task.pausedAt&&!task.cancelled){
-      ok(stamp()-Math.max(task.pausedAt,lastSeen)<600000,'暂停后页面已离线超过 10 分钟，请重新打开原任务续传');
-      await new Promise(resolve=>setTimeout(resolve,120));
-     }
-     ok(!task.cancelled,'已取消传输。重新执行同一任务可复用已校验的数据。');
-    }}
-   });
+   pausable(task,ok);
+   Object.defineProperty(task,'cacheDir',{value:folder});
+   if(b.op.startsWith('time')||b.op==='cloudPlan'||b.op==='cloudShelf'&&['scan','plan'].includes(b.cmd))
+    Object.assign(task,{stage:2,transfer:true,label:'处理',noCancel:true});
   }
   let ctx;
   try{
@@ -670,12 +693,12 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
    if(b.op.startsWith('cloud')){
     const out=await cloud.action(loc,folder,s,ctx,b,env(root));
     if(task){
-     task.transfer=false;
+     if(task.transfer)await task.seal();
      try{await task.clearDownloads?.();}catch{log(scope,'接收成功，缓存将在后续清理');}
     }
     finish(scope,task,ctx.db);return out;
    }
-   const result=await ctx.action(b,live.get(scope));
+   const result=await ctx.action(b,live.get(scope),deliver);
    if(['timeArm','timeSettings','timeMove'].includes(b.op)){
     stopTime(scope);await cloud.arm(loc,folder,s,ctx.db,ctx.dir,env(root));
     const opts=ctx.db.opts;
@@ -689,7 +712,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
       let task;
       try{
        const done=await exclusive(async()=>{
-        task=start(scope,first?'首次检查':source);
+        task=pausable(start(scope,first?'首次检查':source),ok,()=>ok(live.get(scope)===job,'自动保护已停止'));
         ok((await readJson(loc.pin))?.id===loc.device.id&&(await readJson(loc.local))?.id===loc.device.id);
         const c=await context(root,folder,job,task,scope);
         const queue=job.queue;job.queue=new Set();
@@ -777,6 +800,7 @@ export function timeAPI({cloud,env,encode,decode,checked,directory,stat,allowed,
      schedule(true,500);
     }
    }
+   if(task?.transfer)await task.seal();
    if(task){trace(scope).checked=ctx.db.checked;finish(scope,task,ctx.db);}
    return result;
   }catch(e){

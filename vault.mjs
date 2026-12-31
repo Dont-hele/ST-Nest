@@ -1,6 +1,6 @@
 import {guard,cancelGuard} from './guardian.mjs';
 import {cloudAPI} from './cloud.mjs';
-import {timeAPI} from './time.mjs';
+import {timeAPI,localJob} from './time.mjs';
 import {pipeline} from 'node:stream/promises';
 // NEST3. Password and recovery code independently wrap a random vault key.
 // A fresh key per archive authenticates each numbered record and the final totals.
@@ -92,7 +92,7 @@ async function writePayload(file,files,root,key,id,checked,progress){
    const sum=hash();let actual=0;
    for await(const b of createReadStream(src,{highWaterMark:chunk})){
     sum.update(b);actual+=b.length;total+=b.length;
-    await frame(2,b);progress(total);
+    await frame(2,b);await progress(total);
    }
    check(actual===f.size);await frame(3,sum.digest());
   }
@@ -129,7 +129,7 @@ async function parsePayload(fd,key,id,out,permit,progress,select){
     received+=payload.length;total+=payload.length;sum.update(payload);
     if(select)await select(current,payload);
     if(handle)await writeAll(handle,payload);
-    progress(total);
+    await progress(total);
    }else if(tag===3){
     check(current&&received===current.size&&sum.digest().equals(payload));
     if(handle){await handle.close();handle=null;}
@@ -198,7 +198,11 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    if(durable)await fd.sync();
   }finally{await fd.close();}
  }
- async function route(root,loc,b,res){
+ async function route(root,loc,b,res,task){
+  const report=async(done,total)=>{
+   progresses.set(loc.scope,{done,total});
+   if(task){task.done=done;task.total=total||0;await task.checkpoint();}
+  };
   const {scope,vault}=loc;
   const op=b.op;
   requireThat(typeof crypto.argon2==='function','本机 Node.js 缺少 Argon2 支持，请使用带该接口的 Node.js 24.7+');
@@ -238,10 +242,11 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    return {timeError,id,name,handle:s.handle,recovery,ticket,items:await archives(folder)};
   }
   const work=async(file,conf,key,skip,out)=>{
+   if(task){task.label=out?'解包':'校验';await report(0);}
    const h=await fs.open(file,'r');
    try{
     if(skip)await readHeader(h);
-    return await parsePayload(h,key,conf.id,out,permit,n=>progresses.set(scope,{done:n}));
+    return await parsePayload(h,key,conf.id,out,permit,report);
    }finally{await h.close();}
   };
   async function extract(file,conf,key,skip){
@@ -253,7 +258,8 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
     const data=await work(file,conf,key,skip,temp);
     const m={id,at:new Date().toISOString(),...data};
     await atomic(path.join(temp,'manifest.json'),{...m,checksum:hash().update(text(m)).digest('hex')});
-    const ok=await verify(temp,id);
+    const ok=await verify(temp,id,task);
+    await task.seal();
     await fs.rename(temp,path.join(vault,id));return ok;
    }catch(e){await fs.rm(temp,{recursive:true,force:true});throw e;}
   }
@@ -289,6 +295,7 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
       const sums=await fs.readFile(u.map),part=Buffer.alloc(step),fd=await fs.open(match,'r');
       try{
        for(let p=0;p+32<=sums.length;p+=32){
+        await report(p/32*step,u.size);
         const offset=p/32*step,len=Math.min(step,u.size-offset);
         const sha=sums.toString('hex',p,p+32);
         if(/^0+$/.test(sha)||offset+len>st.size)continue;
@@ -308,6 +315,7 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
     await space(top,b.size);
     await fs.writeFile(u.file,'',{flag:'wx',mode:0o600});
    }
+   await task.seal();
    armUpload(scope,u);uploads.set(scope,u);return resume?{id,chunks}:{id};
   }
   if(op==='upload'||op==='import'||op==='cancelUpload'){
@@ -394,12 +402,24 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
   }
   if(typeof op==='string'&&op.startsWith('cloud'))return time.invoke(root,loc,folder,s,b);
   if(typeof op==='string'&&op.startsWith('time')&&op!=='timeArm'){
-   const out=await time.invoke(root,loc,folder,s,b);
    if(op==='timeExport'){
+    await time.invoke(root,loc,folder,s,b,async(data,t)=>{
+     t.label='下载';t.done=0;
     res.type('application/octet-stream');res.set('Content-Disposition','attachment; filename="nest-recovery.bin"');
-    res.end(out.data);return null;
+     if(!res.write){res.end(data);return;}
+     res.set('Content-Length',String(data.length));
+     await pipeline((async function*(){
+      for(let i=0;i<data.length;i+=262144){
+       await t.checkpoint();
+       const part=data.subarray(i,i+262144);
+       yield part;t.done+=part.length;
+      }
+      await t.seal();
+     })(),res);
+    });
+    return null;
    }
-   return out;
+   return time.invoke(root,loc,folder,s,b);
   }
   if(op==='password'){
    requireThat(passOK(b.next),'新密码至少 12 位');
@@ -417,9 +437,10 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    await space(folder,total*1.01+files.length*8192);
    const id=crypto.randomUUID(),tmp=path.join(folder,'.tmp-'+id);
    try{
-    await writePayload(tmp,files,root,s.key,s.id,checked,n=>progresses.set(scope,{done:n,total}));
+    await writePayload(tmp,files,root,s.key,s.id,checked,n=>report(n,total));
     const result=await work(tmp,conf,s.key,false,null);
     requireThat(JSON.stringify(files)===JSON.stringify(await list(root,b.keys)),'源数据发生变化，快照未发布');
+    await task.seal();
     await fs.rename(tmp,path.join(folder,id+'.bin'));
     return {items:await archives(folder),count:result.files.length,bytes:result.bytes};
    }finally{await fs.rm(tmp,{force:true});}
@@ -436,9 +457,10 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    const extract=async push=>{
     const h=await fs.open(file,'r');
     try{
-     const summary=await parsePayload(h,s.key,s.id,null,permit,n=>progresses.set(scope,{done:n}),
+     const summary=await parsePayload(h,s.key,s.id,null,permit,report,
       (f,bytes)=>push&&f.rel===b.rel?push(bytes):undefined);
      const chats=summary.files.filter(f=>/^(?:chats|group chats)\/.+\.jsonl$/.test(f.rel));
+     await task.seal();
      if(!push)return {chats:chats.map(({rel,size})=>({rel,size}))};
      const item=chats.find(c=>c.rel===b.rel);
      requireThat(item?.size>0,'请选择归档中的单聊或群聊');return item;
@@ -484,13 +506,30 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
     check(version(await fd.stat())===tag);
     if(op==='exportPiece')return {data:(await piece(b.index)).toString('base64')};
     const sums=[];
-    for(let i=0;i<count;i++)sums.push(hash().update(await piece(i)).digest('hex'));
+    for(let i=0;i<count;i++){
+     await report(i*step,st.size);
+     sums.push(hash().update(await piece(i)).digest('hex'));
+    }
     check(version(await fd.stat())===tag);
     return {tag,sums,total:st.size+prefix.length};
    }finally{await fd.close();}
   }
   if(op==='disk'||op==='export'){
    await work(file,conf,s.key,false,null);
+   const same=x=>x.ino===st.ino&&x.size===st.size&&x.mtimeMs===st.mtimeMs&&x.ctimeMs===st.ctimeMs;
+   check(same(await stat(file)));
+   task.label='导出';
+   async function* parts(){
+    let n=0;
+    await report(0,st.size);
+    for await(const part of createReadStream(file)){
+     await task.checkpoint();
+     yield part;n+=part.length;
+     await report(n,st.size);
+    }
+    await task.seal();
+    check(n===st.size&&same(await stat(file)));
+   }
    if(op==='disk'){
     const dest=await directory(folder,'exports',true);
     await space(dest,st.size);
@@ -499,7 +538,7 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
      const fd=await fs.open(tmp,'wx',0o600);
      try{
       await writeAll(fd,packHeader(conf,s.key));
-      for await(const part of createReadStream(file))await writeAll(fd,part);
+      for await(const part of parts())await writeAll(fd,part);
       await fd.sync();
      }finally{await fd.close();}
      await fs.rename(tmp,path.join(dest,name));return {name};
@@ -509,11 +548,15 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
    res.type('application/octet-stream');res.set('Content-Length',String(st.size+prefix.length));
    res.set('Content-Disposition','attachment; filename="'+b.archive+'.nest"');
    res.write(prefix);
-   await pipeline(createReadStream(file),res);return null;
+   await pipeline(parts(),res);return null;
   }
   throw new Notice('未知仓库操作');
  }
- return {async finish(root,loc,s,head){
+ return {keep(scope,b){
+  const u=uploads.get(scope),s=sessions.get(scope);
+  if(u&&b.keepUpload===u.id)armUpload(scope,u);
+  if(s&&this.valid(scope,b)&&s.timer&&!s.working)touch(scope,s);
+ },async finish(root,loc,s,head){
   const folder=await directory(await directory(loc.vault,'encrypted'),s.id);
   await time.invoke(root,loc,folder,s,{op:'timeArm'});
   try{await time.invoke(root,loc,folder,s,{op:'cloudRelay',cmd:'release',head});}
@@ -521,11 +564,18 @@ export function vaultAPI({directory,stat,atomic,readJson,requireThat,Notice,list
  },valid:(scope,b)=>!!sessions.get(scope)&&sessions.get(scope).handle===b.handle&&sessions.get(scope).id===b.box,uploading:scope=>uploads.has(scope),stop:scope=>drop(scope),progress:loc=>progresses.get(loc.scope)||{},async run(root,loc,b,res){
   const current=sessions.get(loc.scope);
   const active=current&&b.handle===current.handle&&!(b.op==='cloudRelay'&&b.cmd==='status')?current:null;
-  if(active)clearTimeout(active.timer);
-  try{return await route(root,loc,b,res);}
+  if(active){clearTimeout(active.timer);active.working=(active.working||0)+1;}
+  try{
+   const names={save:'加密备份',disk:'导出至磁盘',export:'下载备份',exportInfo:'核对下载分块',
+    import:'解包导入',startUpload:'核对导入分块',decrypt:'解密备份',check:'校验备份',
+    archiveChats:'读取归档',archiveHistory:'提取归档'};
+   if(typeof b.op==='string'&&Object.hasOwn(names,b.op))return await localJob(loc.scope,names[b.op],requireThat,
+    !['import','startUpload'].includes(b.op),task=>route(root,loc,b,res,task));
+   return await route(root,loc,b,res);
+  }
   catch(e){if(e instanceof Notice)throw e;if(/^cloud|^drive/.test(b.op)&&b.op!=='driveJoin')throw new Notice(e.message==='auth'?'请先连接 Google Drive 或重新授权':'云端请求失败，请检查授权、网络和数据完整性');throw new Notice(['driveJoin','import','unlock','password','decrypt','check'].includes(b.op)?fail:'操作失败，请检查文件和磁盘空间');}
   finally{
-   if(active&&active===sessions.get(loc.scope))touch(loc.scope,active);
+   if(active&&!--active.working&&active===sessions.get(loc.scope))touch(loc.scope,active);
    progresses.delete(loc.scope);
   }
  }};
